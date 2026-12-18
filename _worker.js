@@ -2755,7 +2755,11 @@ function settingsPage(o) {
   p { font-size:14px; line-height:1.5; color:var(--text-dim); margin:0 0 14px; }
   .sub { font-size:12px; color:var(--text-dim); margin-top:2px; }
   .msg { border:1px solid var(--accent); border-radius:4px; padding:10px 12px; font-size:14px; margin:0 0 18px; background:var(--surface); }
-  .row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 0; border-bottom:1px solid var(--border); word-break:break-all; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 0; border-bottom:1px solid var(--border); }
+  .row > div { flex:1 1 0; min-width:0; overflow-wrap:anywhere; }
+  .row > form { flex:0 0 auto; }
+  .row button { white-space:nowrap; }
+  @media (max-width:480px) { .row { flex-wrap:wrap; } .row > div { flex:1 1 100%; } }
   .row b { font-weight:500; font-size:14px; }
   .focus { border:1px solid var(--accent); border-radius:4px; padding:2px 12px; margin:0 0 16px; background:var(--surface); }
   .focus .row { border-bottom:0; }
@@ -2769,7 +2773,8 @@ function settingsPage(o) {
   .field { display:flex; gap:8px; margin-top:12px; }
   .field input { flex:1; min-width:0; border:1px solid var(--border); background:var(--surface); color:var(--text); border-radius:4px; padding:10px 12px; font-size:16px; font-family:ui-monospace,monospace; }
   .ipbox { margin-top:12px; border:1px solid var(--border); border-radius:4px; background:var(--surface); padding:8px 12px; font-family:ui-monospace,monospace; font-size:12px; }
-  .row2 { display:flex; gap:12px; padding:4px 0; word-break:break-all; }
+  .row2 { display:flex; gap:12px; padding:4px 0; }
+  .row2 span:last-child { flex:1; min-width:0; overflow-wrap:anywhere; }
   .lbl { flex:0 0 78px; color:var(--text-dim); text-transform:uppercase; font-size:11px; letter-spacing:.08em; }
   .state { font-family:ui-monospace,monospace; font-size:12px; }
 </style>
