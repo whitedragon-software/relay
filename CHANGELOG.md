@@ -350,6 +350,34 @@
   the relay already drops, and once everything is served from the relay's
   origin its host lists block the proxied copies of the site's own scripts,
   images and requests.
+- Speed test (`/speedtest`, linked from Settings → **Speed test**), now reporting real
+  rates. It measures the relay one hop at a time — latency to the Worker and the data
+  center serving you, download and upload, a real file pulled through the relay, sites
+  compared direct / via relay / from the Worker, and a WebSocket echo — and prints every
+  throughput as Mbit/s, switching to Gbit/s above 1000, with MB/s in brackets. Download and
+  upload are **time-boxed** (one connection for 3 s, six for 5 s, four upload connections for
+  4 s): the first part is skipped as ramp-up, the rest divided by the time it took, and the
+  sustained rate and the best single second are both shown, under a headline with the best
+  download and the upload. A **Proxied file** stage pulls a big file (default
+  `https://speed.cloudflare.com/__down?bytes=25000000`, editable, empty skips it) through
+  the whole path, site to Worker to you, on one and on four connections. A **Data limit per
+  stage** (100 MB / 500 MB / 2 GB / 8 GB, default 500 MB) bounds every download, upload and
+  proxied-file stage. The verdict at the end reads the new numbers, and **Copy results**
+  includes them. The endpoints (`/__relay_speed/ping`, `down`, `up`, `fetch`, `ws`) are
+  behind the password gate and refuse cross-site requests; `/speedtest` and
+  `/__relay_speed/` are in the Service Worker's own-path list and answered before the
+  escape-recovery logic.
+- **Speed** button in the diagnostic panel. It opens a small popup in the middle of the
+  page that runs a quick ping / download (3 s, four connections, 150 MB cap) / upload (3 s,
+  two connections, 50 MB cap) and shows the results in Mbit/s or Gbit/s, with **Run again**,
+  **Full test** (opens `/speedtest`) and **×**, which also stops a run. It calls the relay's
+  own endpoints with the native fetch and is written with Promise chains rather than
+  `async`/`await`, so a browser that cannot parse the newer syntax still loads the rest of
+  the injected script. Clicks inside it are not treated as page links.
+- **hide** button on the IP readouts, at the end of the first line, in Settings → Your IP
+  and in the panel's IP lines. Pressing **Check my IP** / **IP** again still refreshes; **hide**
+  removes the lines, and a reply that arrives after **hide** is discarded (a sequence
+  counter), so a slow lookup cannot bring the readout back.
 
 ### Changed
 - `Sec-Fetch-Site` sent upstream now describes the request as the real site
@@ -365,7 +393,7 @@
   switched automatically; they now open in original mode until switched
   (they are one-tap suggestions), and the same applies to `poki.com`, which
   renders nothing in original mode.
-- Speed. The injected client script (about 39 KB minified) is no longer
+- Speed. The injected client script (about 54 KB minified at first, 62 KB with the speed popup) is no longer
   inlined in every HTML page. It is served from `/__relay_inject.js?v=<hash>`
   with `Cache-Control: public, max-age=31536000, immutable` and an `ETag`,
   built and minified once per isolate, with the SHA-256 prefix of the text as
@@ -445,6 +473,18 @@
     page load.
 - Version markers: the homepage footer reads `build v0.13.0 ·
   path-embedded` and the panel header `relay v0.13.0 — failed requests`.
+- Injected script size: about 54 KB minified at the start of this release (the earlier
+  "about 39 KB" figure was out of date), about 62 KB with the speed popup. It is still served
+  once from `/__relay_inject.js?v=<hash>` with a one-year immutable cache.
+- Cookie lookups: `relayGetCookie` parses the `Cookie` header once per request into a
+  `Map` (kept in a `WeakMap` keyed by the request) instead of building a `RegExp` for every
+  lookup — several lookups per request (login, real-path list, privacy flags, context,
+  game frames). The first occurrence of a name still wins, and a cookie name is no longer
+  interpolated into a regular expression.
+- The speed-test download stream uses 256 KB chunks (was 64 KB), so the Worker's own
+  streaming is not what limits a Gbit/s measurement.
+- The panel header wraps its buttons on narrow screens instead of overflowing, now that it
+  has a **Speed** button next to IP, Mode, Frames, Link and Copy.
 
 ### Fixed
 - `upstream.url` was blanked whenever a header was stripped. Re-wrapping a
@@ -471,6 +511,17 @@
   not be streamed.
 - A leftover `__relay_ctx` cookie could keep re-routing bare paths after a
   site was taken out of real-path mode (see Added: per-site browsing mode).
+- Settings page text collapsed into a column of single letters in a full-screen window. The
+  rows used `word-break: break-all` on a flex container, which lets the text block shrink to
+  one character wide while the button keeps its width. The text block now takes the
+  remaining space (`flex: 1 1 0; min-width: 0; overflow-wrap: anywhere`), buttons stay on
+  one line, and on screens under 480 px the button drops below the text. The IP box's
+  value column got the same treatment.
+- Pressing the IP button a second time only refreshed the readout and never hid it (see
+  Added: **hide** button).
+- A cookie with a malformed percent-escape (`%E0%A4%A`) made `decodeURIComponent` throw
+  while the password cookie was being read, which ended in the relay's 500 page instead of
+  the login redirect. Cookie values that cannot be decoded are now used as they are.
 
 ## v0.12.0
 
