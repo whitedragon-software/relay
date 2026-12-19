@@ -50,12 +50,16 @@ is not proof of a relay fault: compare it with the same site opened directly.
 - [ ] 2.10 `RELAY/https://httpbin.org/response-headers?Strict-Transport-Security=max-age=1` : the response headers contain no `Strict-Transport-Security`.
 - [ ] 2.11 **Speed test page:** Settings → **Speed test** opens `/speedtest`. **Run test** shows, in Transfer, a headline "Download … Upload …" and rows in Mbit/s (Gbit/s above 1000, with MB/s in brackets); the best-second rows are at least the sustained rows; **Stop** ends a run with "Stopped."; **Copy results** pastes a report that includes the rates.
 - [ ] 2.12 **Data limit:** set 100 MB and run: each stage's "Data moved" stays near that (a few MB over is in-flight data); 500 MB is the default.
-- [ ] 2.13 **Proxied file:** the default Cloudflare file gives a rate under "Through the relay: a real file"; emptying the field skips the section; a nonsense address shows "Nothing came down (HTTP …)" rather than hanging; the "Failed requests" row appears only when something failed.
+- [ ] 2.13 **Fast.com / file:** the default `fast.com` shows "Your line, direct" and "Through the relay" rows and "the relay delivers N% of your direct speed"; if the direct row says failed, the servers refused browser reads (CORS) and only the relay rows count; a custom file address (any big file) replaces it; emptying the field skips the section; a nonsense address or an unreachable Fast.com shows the reason, not a zero.
 - [ ] 2.14 **Sites and WebSocket:** the three default sites each show direct / via relay / Worker times and an overhead; with a `wss://` echo address the WebSocket section also shows the bridge round trip; the verdict at the end mentions the through-the-proxy rate.
 - [ ] 2.15 **Cross-site refusal:** from the console of another site run `fetch('RELAY/__relay_speed/down?bytes=100',{mode:'no-cors'})` and look at Network: the relay answers 403. With a password set and signed out, `/speedtest` redirects to `/login`.
-- [ ] 2.16 **Panel Speed popup:** debug bar on; on any proxied page open `relay` → **Speed**: a popup in the middle of the page shows ping, then download, then upload in Mbit/s or Gbit/s; **Run again** repeats; **Full test** opens `/speedtest`; **×** closes it and, pressed mid-run, stops the run (no more requests in Network); opening it again works. Clicks in the popup do nothing to the page behind it.
+- [ ] 2.16 **Panel Speed popup:** debug bar on; on any proxied page open `relay` → **Speed**: a popup in the middle of the page shows ping, then your line (direct), then through the relay, then upload, in Mbit/s or Gbit/s; a failed stage names its reason; **Run again** repeats; **×** closes it and, pressed mid-run, stops the run (no more requests in Network); opening it again works; clicks in the popup do nothing to the page behind it.
 - [ ] 2.17 **Panel IP hide:** `relay` → **IP** shows the lines with **hide** at the end of the first; **hide** removes them; **IP** again shows them; **Copy** never contains an IP.
 - [ ] 2.18 **Bad cookie:** with a password set, in DevTools set a cookie `__relay_pwd` with the value `%E0%A4%A` on the relay's origin and reload: you are sent to `/login`, not to an error page.
+- [ ] 2.19 **Drag:** press and drag the popup's title bar with the mouse, then with a finger on a phone: it follows and stays inside the screen; the buttons in the title bar still click; after a move, **Run again** still works.
+- [ ] 2.20 **Full test, original mode:** on `RELAY/https://example.com` open the popup → **Full test**: a **new tab** opens `RELAY/speedtest?from=panel` showing the speed test (not example.com's 404 or a redirect into `example.com/speedtest`).
+- [ ] 2.21 **Full test, real-path mode:** on a real-path site (`bbc.com` switched in Settings) the same button opens the speed test in a new tab, not the site's own `/speedtest`. Also try with the popup blocker on: if no tab opens, the current tab goes to the speed test.
+- [ ] 2.22 **Zero results:** in DevTools → Network, block `/__relay_speed/down` and run the test: the download rows say `failed (...)` with a reason; the test does not hang and never prints "0 Mbit/s". Unblock and the numbers return.
 
 ## 3. Search engines
 
@@ -67,6 +71,7 @@ is not proof of a relay fault: compare it with the same site opened directly.
 - [ ] 3.6 `https://www.startpage.com/do/search?q=test` **(partial)**: may show a consent or bot page.
 - [ ] 3.7 `https://www.google.com/search?q=test` **(expected to fail or partly)**: a consent page, a "sorry" captcha page or empty results are Google refusing a datacenter address, not the relay. If results do appear, the result links must not go through `/url?q=`.
 - [ ] 3.8 Search suggestions (type in any engine's box): the dropdown fills without console errors.
+- [ ] 3.9 **Google stays on the relay (any browser):** `RELAY/https://www.google.com/search?q=cloudflare`: click a result, then **Next** / a page number, then the **Images** tab and a logo/home link. The address bar stays `RELAY/https://…` after each one (check Firefox or Safari too, not only Chrome). A page that escapes: open the debug bar, reproduce, press **Copy** and send it with the browser name and the exact step.
 
 ## 4. Logins, cookies and sessions
 
