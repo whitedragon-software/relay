@@ -135,6 +135,17 @@
 // - Client: Worker / SharedWorker URLs and navigator.sendBeacon go through the
 //   relay, document.referrer shows the real referring URL, and the red
 //   "relay" debug button no longer covers the game (debug mode still shows it).
+// Speed test, IP widget, stability (second pass)
+// - The speed test is time-boxed and reports real rates in Mbit/s and Gbit/s (with
+//   MB/s): one connection, several connections, upload, and a real file pulled
+//   THROUGH the relay (site -> Worker -> you). A data limit per stage bounds it.
+// - The "relay" panel on every page has a Speed button: a small popup runs a quick
+//   ping / download / upload test and shows the results in place.
+// - The IP lines (Settings and the panel) have a "hide" button; a late answer can no
+//   longer bring a hidden IP box back.
+// - Cookie lookups are parsed once per request (no RegExp per lookup, and a
+//   malformed percent-escape in a cookie no longer throws), and the speed-test
+//   download stream uses larger chunks.
 
 const SW_PATH = '/__proxy_sw.js';
 const INJECT_PATH = '/__relay_inject.js';
@@ -1696,8 +1707,8 @@ function buildHomeHtml(hasPassword) {
 let SPEED_CHUNK = null;
 function speedChunk() {
   if (!SPEED_CHUNK) {
-    SPEED_CHUNK = new Uint8Array(65536);
-    crypto.getRandomValues(SPEED_CHUNK);
+    SPEED_CHUNK = new Uint8Array(262144);
+    for (let i = 0; i < SPEED_CHUNK.length; i += 65536) crypto.getRandomValues(SPEED_CHUNK.subarray(i, i + 65536));
   }
   return SPEED_CHUNK;
 }
@@ -1875,18 +1886,22 @@ function speedPage() {
   .good { color:var(--good); } .warn { color:var(--warn); }
   .verdict li { font-size:14px; line-height:1.5; margin:0 0 6px; }
   .scroll { overflow-x:auto; }
+  .big { font-size:22px; font-weight:600; margin:4px 0 10px; letter-spacing:-0.01em; line-height:1.35; }
+  .big small { font-size:13px; font-weight:400; color:var(--text-dim); }
+  select { border:1px solid var(--border); background:var(--surface); color:var(--text); border-radius:4px; padding:6px 8px; font-size:14px; font-family:inherit; }
 </style>
 </head>
 <body>
 <div class="wrap">
   <div class="top"><a href="/settings">&larr; Settings</a></div>
   <h1>Speed test</h1>
-  <p>Measures the relay one hop at a time: your connection to Cloudflare, the Worker's download and upload speed, Cloudflare to the sites you list (compared with reaching them directly), and a WebSocket round trip, which is what multiplayer games feel. It uses a few megabytes of data. Nothing is stored.</p>
+  <p>Measures the relay one hop at a time: your connection to Cloudflare, the Worker's download and upload speed, Cloudflare to the sites you list (compared with reaching them directly), and a WebSocket round trip, which is what multiplayer games feel. It moves as much data as your connection carries in about fifteen seconds, bounded by the data limit below. Nothing is stored.</p>
 
   <section>
     <h2>What to run</h2>
     <label><input type="checkbox" id="gLat" checked> Latency</label>
     <label><input type="checkbox" id="gXfer" checked> Download / upload</label>
+    <label><input type="checkbox" id="gProxy" checked> Proxied file</label>
     <label><input type="checkbox" id="gSites" checked> Sites</label>
     <label><input type="checkbox" id="gWs" checked> WebSocket</label>
     <p class="sub" style="margin-top:10px">Sites to compare, one address per line (up to 6). Each is timed directly from your browser, through the relay, and from the Worker.</p>
@@ -1896,6 +1911,9 @@ https://www.cloudflare.com/cdn-cgi/trace</textarea>
     <label style="margin-top:8px"><input type="checkbox" id="bust" checked> add a cache-busting parameter</label>
     <p class="sub" style="margin:10px 0 6px">Optional: a WebSocket echo server to time through the relay's bridge (the full path a game uses).</p>
     <input type="text" id="wsCustom" placeholder="wss://ws.postman-echo.com/raw" spellcheck="false" autocapitalize="none" autocorrect="off">
+    <p class="sub" style="margin:10px 0 6px">A big file to pull through the relay (the real proxy path: site to Worker to you). Leave empty to skip.</p>
+    <input type="text" id="proxyFile" value="https://speed.cloudflare.com/__down?bytes=25000000" spellcheck="false" autocapitalize="none" autocorrect="off">
+    <label style="margin-top:10px">Data limit per stage <select id="dataCap"><option value="100">100 MB</option><option value="500" selected>500 MB</option><option value="2000">2 GB</option><option value="8000">8 GB</option></select></label>
     <div class="actions">
       <button class="primary" id="runBtn" type="button">Run test</button>
       <button id="stopBtn" type="button" disabled>Stop</button>
@@ -1907,6 +1925,7 @@ https://www.cloudflare.com/cdn-cgi/trace</textarea>
 
   <section id="sLat" hidden><h2>Latency</h2><div id="rLat"></div></section>
   <section id="sXfer" hidden><h2>Download and upload</h2><div id="rXfer"></div></section>
+  <section id="sProxy" hidden><h2>Through the relay: a real file</h2><div id="rProxy"></div></section>
   <section id="sSites" hidden><h2>Sites</h2><div class="scroll" id="rSites"></div></section>
   <section id="sWs" hidden><h2>WebSocket round trip</h2><div id="rWs"></div></section>
   <section id="sVerdict" hidden><h2>What this means</h2><ul class="verdict" id="rVerdict" style="padding-left:18px;margin:0"></ul></section>
@@ -1930,7 +1949,16 @@ https://www.cloudflare.com/cdn-cgi/trace</textarea>
     return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2;
   }
   function ms(v) { return v == null ? 'n/a' : (v < 10 ? v.toFixed(1) : String(Math.round(v))) + ' ms'; }
-  function mbps(v) { return v == null ? 'n/a' : (v < 10 ? v.toFixed(2) : v.toFixed(1)) + ' Mbit/s'; }
+  function mbps(v) {
+    if (v == null || !isFinite(v)) return 'n/a';
+    if (v >= 1000) return (v / 1000).toFixed(2) + ' Gbit/s';
+    return (v < 10 ? v.toFixed(2) : v.toFixed(1)) + ' Mbit/s';
+  }
+  function both(v) {
+    if (v == null || !isFinite(v)) return 'n/a';
+    var m = v / 8;
+    return mbps(v) + ' (' + (m >= 100 ? Math.round(m) : m.toFixed(1)) + ' MB/s)';
+  }
   function status(t) { $('status').textContent = t; }
   function bar(f) { $('barFill').style.width = Math.max(0, Math.min(1, f)) * 100 + '%'; }
   function show(id) { $(id).hidden = false; }
@@ -1971,70 +1999,190 @@ https://www.cloudflare.com/cdn-cgi/trace</textarea>
   }
 
   // ---- download / upload ------------------------------------------------------
-  async function downloadOnce(bytes) {
-    var t0 = now();
-    var r = await fetch('/__relay_speed/down?bytes=' + bytes + '&r=' + Math.random(), { cache: 'no-store', signal: signal() });
-    var ttfb = now() - t0;
-    var reader = r.body.getReader();
-    var got = 0;
-    for (;;) {
-      var c = await reader.read();
-      if (c.done) break;
-      got += c.value.length;
+  // Time-boxed: several connections run for a few seconds, the first part is skipped
+  // as ramp-up, and what moved afterwards is divided by the time it took. That gives a
+  // rate (Mbit/s, Gbit/s) instead of the time of one fixed-size file. Every stage also
+  // stops at the data limit.
+  var UPBUF = null;
+  function upBuffer() {
+    if (!UPBUF) {
+      UPBUF = new Uint8Array(8388608);
+      for (var i = 0; i < UPBUF.length; i += 65536) crypto.getRandomValues(UPBUF.subarray(i, i + 65536));
     }
-    var total = now() - t0;
-    var xfer = Math.max(total - ttfb, 1);
-    return { bytes: got, ttfb: ttfb, total: total, mbps: got * 8 / (xfer / 1000) / 1e6 };
+    return UPBUF;
   }
-  async function downloadParallel(n, bytes) {
+  function capBytes() { return (parseInt($('dataCap').value, 10) || 500) * 1048576; }
+  function stopErr() { var e = new Error('Stopped'); e.name = 'AbortError'; return e; }
+  function megabytes(b) { return (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + ' MB'; }
+  function summarize(samples, total, elapsed, fails, httpStatus) {
+    if (!total) return { bytes: 0, seconds: elapsed / 1000, sustained: null, peak: null, fails: fails, status: httpStatus };
+    var t0 = samples[0][0];
+    var skip = Math.min(800, elapsed * 0.15);
+    var base = samples[0];
+    for (var i = 0; i < samples.length; i++) {
+      if (samples[i][0] - t0 >= skip) { base = samples[i]; break; }
+    }
+    var last = samples[samples.length - 1];
+    var dt = (last[0] - base[0]) / 1000;
+    var sustained = dt > 0.2 ? (last[1] - base[1]) * 8 / dt / 1e6 : null;
+    if (sustained == null && elapsed > 50) sustained = total * 8 / (elapsed / 1000) / 1e6;
+    var peak = null;
+    for (var a = 0; a < samples.length; a++) {
+      for (var b = a + 1; b < samples.length; b++) {
+        var w = (samples[b][0] - samples[a][0]) / 1000;
+        if (w >= 1) {
+          var m = (samples[b][1] - samples[a][1]) * 8 / w / 1e6;
+          if (peak == null || m > peak) peak = m;
+          break;
+        }
+      }
+    }
+    if (peak == null || (sustained != null && peak < sustained)) peak = sustained;
+    return { bytes: total, seconds: elapsed / 1000, sustained: sustained, peak: peak, fails: fails, status: httpStatus };
+  }
+  async function timedStreams(makeUrl, streams, ms, maxBytes) {
+    var outer = signal();
+    var inner = new AbortController();
+    if (outer) outer.addEventListener('abort', function () { inner.abort(); });
     var t0 = now();
+    var end = t0 + ms;
+    var total = 0;
+    var fails = 0;
+    var lastStatus = null;
+    var samples = [[t0, 0]];
+    var timer = setInterval(function () { samples.push([now(), total]); }, 250);
+    async function worker() {
+      while (now() < end && fails < 3 && total < maxBytes && !inner.signal.aborted) {
+        try {
+          var r = await fetch(makeUrl(), { cache: 'no-store', signal: inner.signal });
+          lastStatus = r.status;
+          if (!r.ok || !r.body) {
+            fails++;
+            try { if (r.body) r.body.cancel(); } catch (e) {}
+            continue;
+          }
+          var reader = r.body.getReader();
+          for (;;) {
+            var c = await reader.read();
+            if (c.done) break;
+            total += c.value.length;
+            if (now() >= end || total >= maxBytes) {
+              try { await reader.cancel(); } catch (e) {}
+              break;
+            }
+          }
+        } catch (e) {
+          if (inner.signal.aborted) return;
+          fails++;
+          await sleep(150);
+        }
+      }
+    }
     var list = [];
-    for (var i = 0; i < n; i++) list.push(downloadOnce(bytes));
-    var res = await Promise.all(list);
-    var el = (now() - t0) / 1000;
-    var sum = 0;
-    for (var k = 0; k < res.length; k++) sum += res[k].bytes;
-    return { bytes: sum, mbps: sum * 8 / el / 1e6 };
+    for (var i = 0; i < streams; i++) list.push(worker());
+    await Promise.all(list);
+    clearInterval(timer);
+    var tEnd = now();
+    samples.push([tEnd, total]);
+    if (outer && outer.aborted) throw stopErr();
+    return summarize(samples, total, tEnd - t0, fails, lastStatus);
   }
-  function randomBuffer(n) {
-    var b = new Uint8Array(n);
-    for (var i = 0; i < n; i += 65536) crypto.getRandomValues(b.subarray(i, Math.min(n, i + 65536)));
-    return b;
-  }
-  async function uploadOnce(bytes) {
-    var buf = randomBuffer(bytes);
+  async function timedUpload(streams, ms, maxBytes) {
+    var outer = signal();
+    var inner = new AbortController();
+    if (outer) outer.addEventListener('abort', function () { inner.abort(); });
+    var buf = upBuffer();
     var t0 = now();
-    var r = await fetch('/__relay_speed/up', { method: 'POST', body: buf, headers: { 'Content-Type': 'application/octet-stream' }, cache: 'no-store', signal: signal() });
-    var j = await r.json();
-    var t = now() - t0;
-    return { bytes: j.bytes || bytes, total: t, mbps: (j.bytes || bytes) * 8 / (t / 1000) / 1e6 };
+    var end = t0 + ms;
+    var done = 0;
+    var lastDone = t0;
+    var fails = 0;
+    var lastStatus = null;
+    async function worker() {
+      var size = 524288;
+      while (now() < end && fails < 3 && done < maxBytes && !inner.signal.aborted) {
+        try {
+          var s0 = now();
+          var r = await fetch('/__relay_speed/up', { method: 'POST', body: buf.subarray(0, size), headers: { 'Content-Type': 'application/octet-stream' }, cache: 'no-store', signal: inner.signal });
+          lastStatus = r.status;
+          var j = await r.json();
+          if (!r.ok || !j || !j.ok) { fails++; continue; }
+          var got = j.bytes || size;
+          var n = now();
+          done += got;
+          lastDone = n;
+          size = Math.max(262144, Math.min(8388608, Math.round(got / (Math.max(n - s0, 1) / 1000) * 0.5)));
+        } catch (e) {
+          if (inner.signal.aborted) return;
+          fails++;
+          await sleep(150);
+        }
+      }
+    }
+    var list = [];
+    for (var i = 0; i < streams; i++) list.push(worker());
+    await Promise.all(list);
+    if (outer && outer.aborted) throw stopErr();
+    var dt = (lastDone - t0) / 1000;
+    var rate = dt > 0.15 && done ? done * 8 / dt / 1e6 : null;
+    return { bytes: done, seconds: dt, sustained: rate, peak: rate, fails: fails, status: lastStatus };
   }
   async function doTransfer() {
-    status('Download (small)...');
-    var small = await downloadOnce(1048576);
+    var cap = capBytes();
+    var url = function () { return '/__relay_speed/down?bytes=26214400&r=' + Math.random(); };
+    status('Download, one connection (3 s)...');
+    var one = await timedStreams(url, 1, 3000, cap);
     bar(0.15);
-    var bigBytes = Math.max(1048576, Math.min(40 * 1048576, Math.round(small.mbps * 1e6 / 8 * 3)));
-    status('Download (' + Math.round(bigBytes / 1048576) + ' MB)...');
-    var big = bigBytes > 1500000 ? await downloadOnce(bigBytes) : small;
-    bar(0.25);
-    status('Download (4 parallel)...');
-    var par = await downloadParallel(4, Math.min(10485760, Math.max(1048576, Math.round(bigBytes / 4))));
-    bar(0.33);
-    status('Upload (small)...');
-    var upSmall = await uploadOnce(1048576);
-    var upBytes = Math.max(1048576, Math.min(20 * 1048576, Math.round(upSmall.mbps * 1e6 / 8 * 3)));
-    status('Upload (' + Math.round(upBytes / 1048576) + ' MB)...');
-    var upBig = upBytes > 1500000 ? await uploadOnce(upBytes) : upSmall;
+    status('Download, 6 connections (5 s)...');
+    var many = await timedStreams(url, 6, 5000, cap);
+    bar(0.28);
+    status('Upload, 4 connections (4 s)...');
+    var up = await timedUpload(4, 4000, cap);
     bar(0.4);
-    R.xfer = { downSmall: small, down: big, par: par, upSmall: upSmall, up: upBig };
-    var html = '<table>' +
-      row('Download, one connection (' + Math.round(big.bytes / 1048576) + ' MB)', mbps(big.mbps), big.mbps > 25 ? 'good' : (big.mbps < 5 ? 'warn' : '')) +
-      row('Download, 4 connections at once', mbps(par.mbps)) +
-      row('Time to first byte of a download', ms(big.ttfb)) +
-      row('Upload (' + Math.round(upBig.bytes / 1048576) + ' MB)', mbps(upBig.mbps), upBig.mbps < 3 ? 'warn' : '') + '</table>';
+    var best = Math.max(one.sustained || 0, many.sustained || 0) || null;
+    R.xfer = { down: { mbps: one.sustained }, par: { mbps: many.sustained }, up: { mbps: up.sustained }, best: best, peak: many.peak };
+    var html = '<div class="big">Download ' + both(best) + '<br>Upload ' + both(up.sustained) +
+      '<br><small>peak download second: ' + mbps(Math.max(one.peak || 0, many.peak || 0) || null) + '</small></div><table>' +
+      row('Download, one connection (sustained)', both(one.sustained)) +
+      row('Download, one connection (best second)', mbps(one.peak)) +
+      row('Download, 6 connections (sustained)', both(many.sustained), many.sustained > 25 ? 'good' : (many.sustained != null && many.sustained < 5 ? 'warn' : '')) +
+      row('Download, 6 connections (best second)', mbps(many.peak)) +
+      row('Upload, 4 connections (sustained)', both(up.sustained), up.sustained != null && up.sustained < 3 ? 'warn' : '') +
+      row('Data moved', megabytes(one.bytes + many.bytes + up.bytes)) +
+      ((one.fails + many.fails + up.fails) ? row('Failed requests', String(one.fails + many.fails + up.fails), 'warn') : '') + '</table>' +
+      '<p class="sub">Rates are sustained speed after a short ramp-up, in megabits per second (Mbit/s, Gbit/s) with megabytes per second in brackets. This is the speed between you and the Worker; the real file test below includes the site as well.</p>';
     $('rXfer').innerHTML = html;
     show('sXfer');
-    note('Transfer: download ' + mbps(big.mbps) + ' (one connection), ' + mbps(par.mbps) + ' (4 at once), upload ' + mbps(upBig.mbps) + ', first byte ' + ms(big.ttfb));
+    note('Transfer: download ' + both(best) + ' (best of one / six connections), upload ' + both(up.sustained) + ', peak ' + mbps(many.peak) + ', moved ' + megabytes(one.bytes + many.bytes + up.bytes));
+  }
+  async function doProxied() {
+    var u = $('proxyFile').value.trim();
+    if (!u) return;
+    if (u.indexOf('http') !== 0) u = 'https://' + u;
+    var cap = capBytes();
+    var mk = function () { return '/' + bust(u); };
+    status('Through the relay: one connection (4 s)...');
+    var one = await timedStreams(mk, 1, 4000, cap);
+    bar(0.5);
+    status('Through the relay: 4 connections (5 s)...');
+    var many = await timedStreams(mk, 4, 5000, cap);
+    R.proxy = { one: one, many: many };
+    var html;
+    if (!one.bytes && !many.bytes) {
+      html = '<p class="warn">Nothing came down' + (many.status || one.status ? ' (HTTP ' + (many.status || one.status) + ')' : '') + '. Check the address: it must be a file big enough to download for a few seconds.</p>';
+    } else {
+      var best = Math.max(one.sustained || 0, many.sustained || 0) || null;
+      html = '<div class="big">' + both(best) + '<br><small>peak second: ' + mbps(Math.max(one.peak || 0, many.peak || 0) || null) + '</small></div><table>' +
+        row('One connection (sustained)', both(one.sustained)) +
+        row('4 connections (sustained)', both(many.sustained)) +
+        row('4 connections (best second)', mbps(many.peak)) +
+        row('Data moved', megabytes(one.bytes + many.bytes)) +
+        ((one.fails + many.fails) ? row('Failed requests', String(one.fails + many.fails), 'warn') : '') + '</table>' +
+        '<p class="sub">A real file, fetched by the Worker from the site and streamed to you: this is the whole proxy path.</p>';
+    }
+    $('rProxy').innerHTML = html;
+    show('sProxy');
+    note('Proxied file ' + u + ': one connection ' + both(one.sustained) + ', 4 connections ' + both(many.sustained) + ', peak ' + mbps(many.peak) + (many.status && many.status !== 200 ? ', HTTP ' + many.status : ''));
   }
 
   // ---- sites ------------------------------------------------------------------
@@ -2187,11 +2335,12 @@ https://www.cloudflare.com/cdn-cgi/trace</textarea>
       if (L.info && L.info.http && L.info.http.indexOf('HTTP/1') === 0) out.push('The connection to the relay is ' + L.info.http + ', not HTTP/2 or HTTP/3: many requests in parallel will be slower.');
     }
     if (X) {
-      var d = X.down.mbps;
+      var d = X.best != null ? X.best : 0;
       out.push(d > 100 ? 'Download through the relay is fast (' + mbps(d) + ').' : d > 25 ? 'Download through the relay is fine for video and large files (' + mbps(d) + ').' : d > 5 ? 'Download through the relay is modest (' + mbps(d) + '): large files and video will be slow.' : 'Download through the relay is slow (' + mbps(d) + ').');
-      if (X.par.mbps < X.down.mbps * 0.8) out.push('Four connections at once were not faster than one: the limit is your connection or the relay, not the number of requests.');
-      if (X.up.mbps < X.down.mbps * 0.05) out.push('Upload is much slower than download (' + mbps(X.up.mbps) + '): uploads and posting large forms will feel slow.');
+      if (X.par.mbps != null && X.down.mbps != null && X.par.mbps < X.down.mbps * 0.8) out.push('Six connections at once were not faster than one: the limit is your connection or the relay, not the number of requests.');
+      if (X.up.mbps != null && X.up.mbps < d * 0.05) out.push('Upload is much slower than download (' + mbps(X.up.mbps) + '): uploads and posting large forms will feel slow.');
     }
+    if (R.proxy && R.proxy.many && R.proxy.many.sustained != null) out.push('Through the whole proxy path (site to Worker to you) a real file came down at ' + both(R.proxy.many.sustained) + ' with four connections' + (R.proxy.one && R.proxy.one.sustained != null ? ' and ' + both(R.proxy.one.sustained) + ' with one' : '') + '.');
     if (S.length) {
       var slowW = S.filter(function (s) { return s.worker != null && s.worker > 400; });
       var overs = S.filter(function (s) { return s.overhead != null; }).map(function (s) { return s.overhead; });
@@ -2226,13 +2375,14 @@ https://www.cloudflare.com/cdn-cgi/trace</textarea>
     ctl = new AbortController();
     report = [];
     R = {};
-    ['sLat', 'sXfer', 'sSites', 'sWs', 'sVerdict'].forEach(function (id) { $(id).hidden = true; });
+    ['sLat', 'sXfer', 'sProxy', 'sSites', 'sWs', 'sVerdict'].forEach(function (id) { $(id).hidden = true; });
     bar(0);
     buttons();
     report.push('Relay speed test, ' + new Date().toISOString() + ', ' + location.host);
     try {
       if ($('gLat').checked) await doLatency();
       if ($('gXfer').checked) await doTransfer();
+      if ($('gProxy').checked) await doProxied();
       if ($('gSites').checked) await doSites();
       if ($('gWs').checked) await doWs();
       bar(1);
@@ -2723,7 +2873,7 @@ function settingsPage(o) {
   const ipSection = IP_WIDGET
     ? '<section><h2>Your IP</h2><p>Your address as Cloudflare sees it, and the address sites see when the relay fetches for you. Nothing is looked up until you press the button.</p>' +
       '<div class="actions"><button type="button" id="ipBtn">Check my IP</button></div>' +
-      '<div class="ipbox" id="ipbox" hidden><div class="row2"><span class="lbl">you</span><span id="ipYou"></span></div>' +
+      '<div class="ipbox" id="ipbox" hidden><div class="row2"><span class="lbl">you</span><span id="ipYou"></span><button type="button" id="ipHide" title="Hide this">hide</button></div>' +
       '<div class="row2"><span class="lbl">sites see</span><span id="ipRelay"></span></div><div class="sub" id="ipVia"></div></div></section>'
     : '';
 
@@ -2774,7 +2924,8 @@ function settingsPage(o) {
   .field input { flex:1; min-width:0; border:1px solid var(--border); background:var(--surface); color:var(--text); border-radius:4px; padding:10px 12px; font-size:16px; font-family:ui-monospace,monospace; }
   .ipbox { margin-top:12px; border:1px solid var(--border); border-radius:4px; background:var(--surface); padding:8px 12px; font-family:ui-monospace,monospace; font-size:12px; }
   .row2 { display:flex; gap:12px; padding:4px 0; }
-  .row2 span:last-child { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .row2 > span:not(.lbl) { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .row2 > button { flex:0 0 auto; align-self:flex-start; padding:3px 9px; font-size:11px; }
   .lbl { flex:0 0 78px; color:var(--text-dim); text-transform:uppercase; font-size:11px; letter-spacing:.08em; }
   .state { font-family:ui-monospace,monospace; font-size:12px; }
 </style>
@@ -2843,9 +2994,18 @@ function settingsPage(o) {
   bd.addEventListener('click', function() { setTheme('dark'); });
   mark();
 
+  var ipSeq = 0;
+  var ipHide = document.getElementById('ipHide');
+  if (ipHide) {
+    ipHide.addEventListener('click', function() {
+      ipSeq++;
+      document.getElementById('ipbox').hidden = true;
+    });
+  }
   var ipBtn = document.getElementById('ipBtn');
   if (ipBtn) {
     ipBtn.addEventListener('click', function() {
+      var my = ++ipSeq;
       var box = document.getElementById('ipbox');
       var you = document.getElementById('ipYou');
       var rel = document.getElementById('ipRelay');
@@ -2857,6 +3017,7 @@ function settingsPage(o) {
       fetch('/__relay_ip', { cache: 'no-store', credentials: 'same-origin' }).then(function(r) {
         return r.json();
       }).then(function(d) {
+        if (my !== ipSeq) return;
         var y = d.you || {};
         var bits = [y.ip || 'unknown'];
         if (y.country) bits.push(y.country);
@@ -2865,6 +3026,7 @@ function settingsPage(o) {
         rel.textContent = d.relay ? d.relay.ip : 'unavailable';
         via.textContent = d.colo ? 'via Cloudflare ' + d.colo : '';
       }).catch(function() {
+        if (my !== ipSeq) return;
         you.textContent = 'unavailable';
         rel.textContent = 'unavailable';
       });
@@ -2922,11 +3084,31 @@ async function relayHashPassword(pwd) {
   return hash;
 }
 
+// Cookies are parsed once per request into a Map (a WeakMap keyed by the Request),
+// instead of building a RegExp for every lookup; a value with a malformed
+// percent-escape is returned as it is instead of throwing.
+const COOKIE_MAP_CACHE = new WeakMap();
 function relayGetCookie(request, name) {
   const header = request.headers.get('Cookie');
   if (!header) return null;
-  const match = header.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
-  return match ? decodeURIComponent(match[1]) : null;
+  let map = COOKIE_MAP_CACHE.get(request);
+  if (!map) {
+    map = new Map();
+    for (const part of header.split(';')) {
+      const i = part.indexOf('=');
+      if (i <= 0) continue;
+      const k = part.slice(0, i).trim();
+      if (!map.has(k)) map.set(k, part.slice(i + 1).trim());
+    }
+    COOKIE_MAP_CACHE.set(request, map);
+  }
+  const v = map.get(name);
+  if (v === undefined) return null;
+  try {
+    return decodeURIComponent(v);
+  } catch {
+    return v;
+  }
 }
 
 async function relayIsAuthed(request, env) {
@@ -5505,12 +5687,14 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
           'box-shadow:0 4px 16px rgba(0,0,0,.4);' +
           'font-family:ui-monospace,monospace;font-size:11px;';
         panel.innerHTML =
-          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' +
           'padding:6px 8px;background:#1a1a1a;border-bottom:1px solid #333;position:sticky;top:0;">' +
           '<span style="color:#ccc;">relay v0.13.0 \u2014 failed requests</span>' +
-          '<span style="display:flex;gap:10px;align-items:center;">' +
+          '<span style="display:flex;gap:6px 10px;align-items:center;flex-wrap:wrap;">' +
           '<button id="__relay_debug_ip" title="Show your IP and the IP sites see" style="background:none;border:1px solid #444;' +
           'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;">IP</button>' +
+          '<button id="__relay_debug_speed" title="Measure the speed of the relay" style="background:none;border:1px solid #444;' +
+          'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;">Speed</button>' +
           '<button id="__relay_debug_mode" title="Switch this site between original and real-path mode" style="background:none;border:1px solid #444;' +
           'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;">Mode</button>' +
           '<button id="__relay_debug_frames" title="Show how this frame sees its parent" style="background:none;border:1px solid #444;' +
@@ -5557,6 +5741,19 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
           if (e.isTrusted === false) return;
           try { relayFramesInfo = relayCollectFrames(); } catch (x) { relayFramesInfo = ['frames info unavailable']; }
           relayRenderList();
+        });
+        document.getElementById('__relay_debug_speed').addEventListener('click', function(e) {
+          if (e.isTrusted === false) return;
+          relayOpenSpeed();
+        });
+        document.getElementById('__relay_debug_list').addEventListener('click', function(e) {
+          var t = e.target;
+          if (e.isTrusted === false || !t || typeof t.getAttribute !== 'function') return;
+          if (t.getAttribute('data-relay-hide') === 'ip') {
+            relayIpSeq++;
+            relayIpInfo = null;
+            relayRenderList();
+          }
         });
         document.getElementById('__relay_debug_link').addEventListener('click', function() {
           var lbtn = document.getElementById('__relay_debug_link');
@@ -5610,16 +5807,20 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         var st = 'padding:6px 8px;border-bottom:1px solid #262626;color:#fc9;word-break:break-all;';
         return relayFramesInfo.map(function(l) { return '<div style="' + st + '">' + relayEsc(l) + '</div>'; }).join('');
       }
+      var relayIpSeq = 0;
       function relayLoadIps() {
+        var my = ++relayIpSeq;
         relayIpInfo = { loading: true };
         relayRenderList();
         var f = typeof origFetch === 'function' ? origFetch : window.fetch;
         f.call(window, proxyOrigin + '/__relay_ip', { cache: 'no-store', credentials: 'same-origin' }).then(function(r) {
           return r.json();
         }).then(function(d) {
+          if (my !== relayIpSeq) return;
           relayIpInfo = d || { error: true };
           relayRenderList();
         }, function() {
+          if (my !== relayIpSeq) return;
           relayIpInfo = { error: true };
           relayRenderList();
         });
@@ -5628,14 +5829,24 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         var d = relayIpInfo;
         if (!d) return '';
         var st = 'padding:6px 8px;border-bottom:1px solid #262626;color:#9ee;word-break:break-all;';
-        if (d.loading) return '<div style="' + st + '">checking IPs...</div>';
-        if (d.error || !d.you) return '<div style="' + st + '">IP check unavailable</div>';
-        var bits = [d.you.ip || 'unknown'];
-        if (d.you.country) bits.push(d.you.country);
-        if (d.you.asn) bits.push('AS' + d.you.asn);
-        return '<div style="' + st + '">you: ' + relayEsc(bits.join(' \u00b7 ')) + '</div>' +
-          '<div style="' + st + '">sites see: ' + relayEsc(d.relay ? d.relay.ip : 'unavailable') +
-          (d.colo ? ' \u00b7 via ' + relayEsc(d.colo) : '') + '</div>';
+        var hideBtn = '<button type="button" data-relay-hide="ip" title="Hide this" style="flex:0 0 auto;background:none;border:1px solid #444;' +
+          'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:2px 8px;">hide</button>';
+        var first = '';
+        var rest = '';
+        if (d.loading) {
+          first = 'checking IPs...';
+        } else if (d.error || !d.you) {
+          first = 'IP check unavailable';
+        } else {
+          var bits = [d.you.ip || 'unknown'];
+          if (d.you.country) bits.push(d.you.country);
+          if (d.you.asn) bits.push('AS' + d.you.asn);
+          first = 'you: ' + relayEsc(bits.join(' \u00b7 '));
+          rest = '<div style="' + st + '">sites see: ' + relayEsc(d.relay ? d.relay.ip : 'unavailable') +
+            (d.colo ? ' \u00b7 via ' + relayEsc(d.colo) : '') + '</div>';
+        }
+        return '<div style="' + st + 'display:flex;gap:8px;justify-content:space-between;align-items:flex-start;">' +
+          '<span style="min-width:0;">' + first + '</span>' + hideBtn + '</div>' + rest;
       }
       function relayRenderList() {
         try {
@@ -5650,6 +5861,179 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
               (r.page ? '<div style="color:#789;">@ ' + relayEsc(r.page) + '</div>' : '') + '</div>';
           }).join('');
         } catch (e) {}
+      }
+
+      // --- Speed popup (the Speed button of the relay panel) ---------------
+      // A quick test of the same endpoints the /speedtest page uses: ping, then a
+      // few seconds of download and of upload, shown as Mbit/s or Gbit/s. It uses
+      // the page's ORIGINAL fetch against the relay's own address, so the patched
+      // fetch never rewrites these requests. Promise chains, no async syntax: a
+      // browser that cannot parse this file must never lose the rest of the script.
+      var relaySpeedBusy = false;
+      var relaySpeedStop = false;
+      function relayRate(m) {
+        if (m == null || !isFinite(m)) return 'n/a';
+        if (m >= 1000) return (m / 1000).toFixed(2) + ' Gbit/s';
+        return (m < 10 ? m.toFixed(2) : m.toFixed(1)) + ' Mbit/s';
+      }
+      function relayRateBoth(m) {
+        if (m == null || !isFinite(m)) return 'n/a';
+        var mb = m / 8;
+        return relayRate(m) + ' (' + (mb >= 100 ? Math.round(mb) : mb.toFixed(1)) + ' MB/s)';
+      }
+      function relaySpeedFetch() { return typeof origFetch === 'function' ? origFetch : window.fetch; }
+      function relaySpeedSet(lines) {
+        var b = document.getElementById('__relay_speed_body');
+        if (!b) return;
+        b.innerHTML = lines.map(function(l) {
+          return '<div style="padding:5px 0;border-bottom:1px solid #262626;word-break:break-word;">' + l + '</div>';
+        }).join('');
+      }
+      function relayPing(n) {
+        var f = relaySpeedFetch();
+        var times = [];
+        var i = 0;
+        function next() {
+          if (i >= n || relaySpeedStop) return Promise.resolve(times);
+          var t = performance.now();
+          i++;
+          return f.call(window, proxyOrigin + '/__relay_speed/ping?r=' + Math.random(), { cache: 'no-store', credentials: 'same-origin' }).then(function(r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+          }).then(function() {
+            if (i > 1) times.push(performance.now() - t);
+            return next();
+          });
+        }
+        return next();
+      }
+      function relayTimedDown(streams, ms, maxBytes) {
+        var f = relaySpeedFetch();
+        var t0 = performance.now();
+        var end = t0 + ms;
+        var total = 0;
+        var mark = null;
+        var fails = 0;
+        function one() {
+          if (performance.now() >= end || total >= maxBytes || fails >= 3 || relaySpeedStop) return Promise.resolve();
+          return f.call(window, proxyOrigin + '/__relay_speed/down?bytes=26214400&r=' + Math.random(), { cache: 'no-store', credentials: 'same-origin' }).then(function(r) {
+            if (!r.ok || !r.body) { fails++; return one(); }
+            var reader = r.body.getReader();
+            function pump() {
+              return reader.read().then(function(c) {
+                if (c.done) return one();
+                total += c.value.length;
+                var n = performance.now();
+                if (!mark && n - t0 >= 500) mark = [n, total];
+                if (n >= end || total >= maxBytes || relaySpeedStop) {
+                  try { reader.cancel(); } catch (e) {}
+                  return;
+                }
+                return pump();
+              });
+            }
+            return pump();
+          }).catch(function() { fails++; return one(); });
+        }
+        var list = [];
+        for (var i = 0; i < streams; i++) list.push(one());
+        return Promise.all(list).then(function() {
+          var base = mark || [t0, 0];
+          var dt = (performance.now() - base[0]) / 1000;
+          return { rate: dt > 0.15 && total > base[1] ? (total - base[1]) * 8 / dt / 1e6 : null, fails: fails };
+        });
+      }
+      function relayTimedUp(streams, ms, maxBytes) {
+        var f = relaySpeedFetch();
+        var buf = new Uint8Array(4194304);
+        for (var k = 0; k < buf.length; k += 65536) crypto.getRandomValues(buf.subarray(k, k + 65536));
+        var t0 = performance.now();
+        var end = t0 + ms;
+        var done = 0;
+        var lastDone = t0;
+        var fails = 0;
+        function one(size) {
+          if (performance.now() >= end || done >= maxBytes || fails >= 3 || relaySpeedStop) return Promise.resolve();
+          var s0 = performance.now();
+          return f.call(window, proxyOrigin + '/__relay_speed/up', { method: 'POST', body: buf.subarray(0, size), headers: { 'Content-Type': 'application/octet-stream' }, cache: 'no-store', credentials: 'same-origin' }).then(function(r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+          }).then(function(j) {
+            var got = (j && j.bytes) || size;
+            var n = performance.now();
+            done += got;
+            lastDone = n;
+            return one(Math.max(262144, Math.min(4194304, Math.round(got / (Math.max(n - s0, 1) / 1000) * 0.5))));
+          }).catch(function() { fails++; return one(size); });
+        }
+        var list = [];
+        for (var i = 0; i < streams; i++) list.push(one(524288));
+        return Promise.all(list).then(function() {
+          var dt = (lastDone - t0) / 1000;
+          return { rate: dt > 0.15 && done ? done * 8 / dt / 1e6 : null, fails: fails };
+        });
+      }
+      function relaySpeedRun() {
+        if (relaySpeedBusy) return;
+        relaySpeedBusy = true;
+        relaySpeedStop = false;
+        var out = [];
+        function show(extra) { relaySpeedSet(extra ? out.concat([extra]) : out); }
+        var wait = function(t) { return '<span style="color:#9ee;">' + t + '</span>'; };
+        show(wait('measuring ping...'));
+        relayPing(7).then(function(times) {
+          if (relaySpeedStop) return;
+          times.sort(function(a, b) { return a - b; });
+          var med = times.length ? times[Math.floor(times.length / 2)] : null;
+          out.push('ping: <b>' + (med == null ? 'n/a' : Math.round(med) + ' ms') + '</b>' + (times.length ? ' (best ' + Math.round(times[0]) + ' ms)' : ''));
+          show(wait('measuring download (3 s)...'));
+          return relayTimedDown(4, 3000, 157286400).then(function(d) {
+            out.push('download: <b>' + relayRateBoth(d.rate) + '</b>' + (d.fails ? ' <span style="color:#ff8a63;">(' + d.fails + ' failed)</span>' : ''));
+            if (relaySpeedStop) return null;
+            show(wait('measuring upload (3 s)...'));
+            return relayTimedUp(2, 3000, 52428800);
+          }).then(function(u) {
+            if (!u) return;
+            out.push('upload: <b>' + relayRateBoth(u.rate) + '</b>' + (u.fails ? ' <span style="color:#ff8a63;">(' + u.fails + ' failed)</span>' : ''));
+            show('');
+          });
+        }).catch(function(err) {
+          out.push('<span style="color:#ff8a63;">test failed: ' + relayEsc(err && err.message ? err.message : 'blocked') + '</span>');
+          show('');
+        }).then(function() { relaySpeedBusy = false; });
+      }
+      function relayOpenSpeed() {
+        var pop = document.getElementById('__relay_speed_pop');
+        if (!pop) {
+          var bcss = 'background:none;border:1px solid #444;color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;';
+          pop = document.createElement('div');
+          pop.id = '__relay_speed_pop';
+          pop.style.cssText = 'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:2147483647;' +
+            'background:#111;border:1px solid #333;border-radius:8px;width:300px;max-width:calc(100vw - 24px);' +
+            'max-height:80vh;overflow:auto;box-shadow:0 8px 28px rgba(0,0,0,.55);color:#eee;' +
+            'font-family:ui-monospace,monospace;font-size:12px;';
+          pop.innerHTML = '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' +
+            'padding:8px 10px;background:#1a1a1a;border-bottom:1px solid #333;">' +
+            '<span style="color:#ccc;">relay speed</span><span style="display:flex;gap:6px;">' +
+            '<button type="button" id="__relay_speed_run" style="' + bcss + '">Run again</button>' +
+            '<button type="button" id="__relay_speed_full" style="' + bcss + '">Full test</button>' +
+            '<button type="button" id="__relay_speed_close" style="background:none;border:0;color:#888;cursor:pointer;font-size:14px;line-height:1;">\u00d7</button>' +
+            '</span></div><div id="__relay_speed_body" style="padding:6px 10px 10px;line-height:1.5;"></div>';
+          (document.body || document.documentElement).appendChild(pop);
+          pop.addEventListener('click', function(e) { e.stopPropagation(); });
+          document.getElementById('__relay_speed_run').addEventListener('click', function(e) {
+            if (e.isTrusted !== false) relaySpeedRun();
+          });
+          document.getElementById('__relay_speed_full').addEventListener('click', function(e) {
+            if (e.isTrusted !== false) window.location.href = proxyOrigin + '/speedtest';
+          });
+          document.getElementById('__relay_speed_close').addEventListener('click', function() {
+            relaySpeedStop = true;
+            pop.style.display = 'none';
+          });
+        }
+        pop.style.display = 'block';
+        relaySpeedRun();
       }
 
       function relayLogFailure(method, realUrl, status, note) {
@@ -6542,7 +6926,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         // panel press logged itself.
         try {
           if (e.target && e.target.closest &&
-              (e.target.closest('#__relay_debug_toggle') || e.target.closest('#__relay_debug_panel'))) {
+              (e.target.closest('#__relay_debug_toggle') || e.target.closest('#__relay_debug_panel') || e.target.closest('#__relay_speed_pop'))) {
             return;
           }
         } catch (err) {}
