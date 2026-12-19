@@ -135,10 +135,54 @@
 // - Client: Worker / SharedWorker URLs and navigator.sendBeacon go through the
 //   relay, document.referrer shows the real referring URL, and the red
 //   "relay" debug button no longer covers the game (debug mode still shows it).
+// Speed test, IP widget, stability (second pass)
+// - The speed test is time-boxed and reports real rates in Mbit/s and Gbit/s (with
+//   MB/s): one connection, several connections, upload, and a real file pulled
+//   THROUGH the relay (site -> Worker -> you). A data limit per stage bounds it.
+// - The "relay" panel on every page has a Speed button: a small popup runs a quick
+//   ping / download / upload test and shows the results in place.
+// - The IP lines (Settings and the panel) have a "hide" button; a late answer can no
+//   longer bring a hidden IP box back.
+// - Cookie lookups are parsed once per request (no RegExp per lookup, and a
+//   malformed percent-escape in a cookie no longer throws), and the speed-test
+//   download stream uses larger chunks.
+// Speed test, third pass
+// - The panel's "Full test" opens /speedtest?from=panel in a NEW tab. A bare
+//   /speedtest requested from a proxied page (original or real-path mode) looked like
+//   that site's own escaped link and was repaired into the site's /speedtest.
+// - The speed popup can be dragged by its title bar (mouse and touch).
+// - Fast.com (Netflix) servers are the default source for the proxy measurement:
+//   /__relay_speed/fast returns their targets; the test reads them directly from the
+//   browser (your own line) and through the relay (the proxy path) and compares them.
+// - Every timed stage has a stall guard (it is aborted shortly after its time is up) and
+//   reports WHY it failed (HTTP status, error) instead of an empty or zero result. The
+//   Worker's own download bytes come from one prebuilt 8 MB buffer, not a stream.
+// - Navigation escapes: inside a click/key/submit handler, reading a link's href (or a
+//   form's action) now returns the PROXIED address, so page code that does
+//   location.href = link.href (Google's result and paging handlers) stays on the relay in
+//   every browser, not only where the Navigation API can catch it. Not applied in
+//   real-path mode. COOP / COEP headers are stripped like the other relay-origin headers.
 
 const SW_PATH = '/__proxy_sw.js';
 const INJECT_PATH = '/__relay_inject.js';
 const SETTINGS_PATH = '/settings';
+const HEALTH_PATH = '/__relay_health';
+// Speed test: the page, and the endpoints it measures (see handleSpeedApi).
+const SPEED_PATH = '/speedtest';
+const SPEED_API = '/__relay_speed/';
+// Privacy switches chosen in Settings (cookie on the relay's origin).
+const PRIV_COOKIE = '__relay_priv';
+// Security headers for the relay's OWN pages (home, settings, cookies, login):
+// no MIME sniffing, no framing by another origin, and no Referer to other sites.
+const OWN_PAGE_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'Content-Security-Policy': "frame-ancestors 'self'",
+  'Referrer-Policy': 'same-origin'
+};
+// Targets the relay refuses to connect to, besides the built-in ones (localhost,
+// private / loopback / link-local / reserved IP ranges, .local / .internal ...).
+// Put your own hostnames here as a regex, for example /(^|\.)example\.corp$/i.
+const TARGET_DENY_HOSTS = /^$/;
 
 // "Real path" mode (EXPERIMENTAL). Sites whose client-side router reads
 // location.pathname (Next.js, React Router, GitHub's React apps) can't work
@@ -153,11 +197,14 @@ const SETTINGS_PATH = '/settings';
 // (/settings -> Browsing mode) and remembered in the MODE_COOKIE cookie. Every
 // site starts in original mode.
 const MODE_COOKIE = '__relay_rp';
+// Optional second hostname for GAME FRAMES, chosen in Settings (Game frames) and
+// remembered in this cookie. See the iframe redirect in handleRelayRequest.
+const FRAME_COOKIE = '__relay_gfo';
 const MODE_MAX_SITES = 40;
 // Sites known to need real-path mode (client-side routers that read
 // location.pathname). Offered as one-tap buttons in Settings, never applied
 // automatically.
-const SUGGESTED_REAL_PATH = ['poki.com', 'playhop.com', 'crazygames.com', 'github.com', 'bbc.com', 'bbc.co.uk', 'react.dev'];
+const SUGGESTED_REAL_PATH = ['openfront.io', 'poki.com', 'playhop.com', 'crazygames.com', 'github.com', 'bbc.com', 'bbc.co.uk', 'react.dev'];
 const CTX_COOKIE = '__relay_ctx';
 const DEBUG_PATH = '/__relay_debug';
 // OPTIONAL speed switch, OFF by default: hostnames matching this are answered
@@ -178,22 +225,37 @@ const COOKIES_PATH = '/cookies';
 // A request is in "game context" when its target host OR the page that made it
 // (from the Referer) matches GAME_HOSTS. Add portals here.
 const GAME_MODE = true;
-const GAME_HOSTS = /(^|\.)(poki\.com|poki-gdn\.com|poki-cdn\.com|playhop\.com|games\.yandex\.(ru|com)|yandex\.net|yastatic\.net|crazygames\.com|gamedistribution\.com|gamemonetize\.com|y8\.com|itch\.io|itch\.zone|kongregate\.com|newgrounds\.com|ungrounded\.net|miniclip\.com|armorgames\.com|addictinggames\.com)$/i;
-// Ad / analytics hosts refused in game context. The answer is a 403 with an
-// empty body, which is what a browser ad-blocker looks like to an SDK (the
-// script's error event fires), so the SDK takes its "no ads" path and the game
-// starts instead of waiting on an ad request. Set GAME_BLOCK_ADS to false if a
-// game hangs because of it. OFF by default: blocking is a guess about how each
-// game's SDK reacts, and it is not worth risking a game that would otherwise load.
+const GAME_HOSTS = /(^|\.)(openfront\.io|poki\.com|poki-gdn\.com|poki-cdn\.com|playhop\.com|games\.yandex\.(ru|com)|yandex\.net|yastatic\.net|crazygames\.com|gamedistribution\.com|gamemonetize\.com|y8\.com|itch\.io|itch\.zone|kongregate\.com|newgrounds\.com|ungrounded\.net|miniclip\.com|armorgames\.com|addictinggames\.com)$/i;
+// Ad and analytics hosts, refused in game context (GAME_BLOCK_ADS). Header bidding
+// (Prebid) fires a dozen auctions at once at page load, each with a ~2 s timeout,
+// and through a relay they time out ("signal is aborted without reason"), so a
+// game's start waited on ads that were never going to arrive. Refusing them at once
+// is faster: a POST (an auction, a log beacon) is answered 204 - OpenRTB's own "no
+// bid" - and anything else (a script, a pixel, an ad frame) gets an empty 403, which
+// is what a browser ad-blocker looks like to an SDK (the script's error event
+// fires), so the SDK takes its "no ads" path. Settings -> Privacy and sign-ins ->
+// "Allow ads on game sites" turns it off for one browser; set GAME_BLOCK_ADS to
+// false to turn it off for everyone.
 // Game PORTALS built as client-side apps (poki.com, playhop.com, crazygames.com)
 // need real-path mode (Settings -> Browsing mode), because their routers read
 // location.pathname. Only the portal belongs there, never the game's own host
 // (poki-gdn.com...): real-path mode keeps ONE real origin in a cookie shared by
 // every frame.
-const GAME_BLOCK_ADS = false;
-const GAME_AD_HOSTS = /(^|\.)(googlesyndication\.com|doubleclick\.net|googleadservices\.com|googletagservices\.com|googletagmanager\.com|google-analytics\.com|imasdk\.googleapis\.com|2mdn\.net|adnxs\.com|amazon-adsystem\.com|criteo\.(com|net)|rubiconproject\.com|pubmatic\.com|openx\.net|casalemedia\.com|smartadserver\.com|adsafeprotected\.com|moatads\.com|scorecardresearch\.com|hotjar\.com|connect\.facebook\.net|mc\.yandex\.(ru|com)|an\.yandex\.ru|adfox\.yandex\.ru|adfox\.ru|yandexadexchange\.net|yabs\.yandex\.ru|adfstat\.yandex\.ru)$/i;
+const GAME_BLOCK_ADS = true;
+const GAME_AD_HOSTS = /(^|\.)(googlesyndication\.com|doubleclick\.net|googleadservices\.com|googletagservices\.com|googletagmanager\.com|google-analytics\.com|imasdk\.googleapis\.com|2mdn\.net|adnxs\.com|appnexus\.com|amazon-adsystem\.com|rubiconproject\.com|pubmatic\.com|openx\.net|casalemedia\.com|indexww\.com|smartadserver\.com|adsafeprotected\.com|moatads\.com|doubleverify\.com|iasds01\.com|scorecardresearch\.com|hotjar\.com|connect\.facebook\.net|media\.net|a-mo\.net|richaudience\.com|unrulymedia\.com|3lift\.com|triplelift\.com|ay\.delivery|sonobi\.com|33across\.com|yellowblue\.io|connectad\.io|nexx360\.io|ingage\.tech|4dex\.io|marphezis\.com|presage\.io|intentiq\.com|fuseplatform\.net|adform\.net|improvedigital\.com|onetag-sys\.com|teads\.tv|sharethrough\.com|gumgum\.com|yieldmo\.com|taboola\.com|outbrain\.com|bidswitch\.net|adsrvr\.org|liveintent\.com|id5-sync\.com|bluekai\.com|krxd\.net|permutive\.com|lijit\.com|sovrn\.com|adkernel\.com|mgid\.com|adsco\.re|bat\.bing\.com|t\.poki\.io|an\.yandex\.ru|adfox\.yandex\.ru|adfox\.ru|yandexadexchange\.net|yabs\.yandex\.ru|adfstat\.yandex\.ru|criteo\.(com|net)|mc\.yandex\.(ru|com))$/i;
 // File types that count as game assets: edge-cached and long-cached even when
 // fetched via fetch()/XHR (which the normal rules treat as uncacheable).
+// Hosts that serve the GAME ITSELF (the iframe document), as opposed to the
+// portal around it. Their pages are a canvas and a script: the client script
+// runs in "lean" mode there (no DOM mutation watcher, which only costs frame
+// time on a page that keeps updating its own DOM). A host missing from this list
+// still gets lean mode at runtime when it has a canvas and almost no links.
+const GAME_FRAME_HOSTS = /(^|\.)(poki-gdn\.com|html5\.gamedistribution\.com|itch\.zone|ungrounded\.net|gamemonetize\.co|games\.crazygames\.com|openfront\.io|yandex\.net|yastatic\.net)$/i;
+// Game traffic is retried more eagerly than ordinary browsing: one server-side
+// retry of a GET that failed with a transient 5xx / Cloudflare edge status, and
+// up to two client-side retries of a game's fetch() on a network error or such a
+// status. A game that fails to load one asset usually stops loading altogether.
+const GAME_RETRY = true;
 const GAME_ASSET_PATH = /\.(wasm|unityweb|data|bundle|pck|mem|symbols|glb|gltf|ktx2|basis|atlas|skel|fnt|ogg|mp3|wav|m4a|br|gz)$/i;
 
 // ---- IP widget ----------------------------------------------------------------
@@ -350,16 +412,45 @@ function derivedHostHint(targetHost, proxyOrigin) {
 const COOKIE_JAR = true;
 const JAR_PREFIX = '__rj_';
 const JAR_COOKIE_MAX = 3800;      // one relay cookie, name + value (browsers cap a cookie near 4 KB)
-const JAR_SITE_MAX = 6000;        // all of one site's cookies together
-const JAR_BUDGET = 10000;         // every jar cookie together; keeps the Cookie header small
+const JAR_SITE_MAX = 10000;       // all of one site's cookies together (large sign-in providers set many)
+const JAR_MAX_CHUNKS = 5;         // a value too big for one relay cookie is split over up to this many
+const JAR_BUDGET = 14000;         // every jar cookie together; keeps the Cookie header under Cloudflare's 16 KB per-header limit
 const JAR_MAX_AGE_MS = 400 * 24 * 3600 * 1000;
 // There is no public-suffix list in a single-file Worker; these multi-label
 // suffixes are the common ones, so a site cannot set a cookie for "co.uk".
 const TWO_LEVEL_SUFFIXES = new Set([
-  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'com.au', 'net.au', 'org.au', 'edu.au',
-  'co.jp', 'or.jp', 'ne.jp', 'co.nz', 'org.nz', 'co.in', 'net.in', 'org.in', 'co.kr',
-  'com.br', 'com.cn', 'com.mx', 'com.tr', 'com.sg', 'com.hk', 'com.tw', 'com.ar',
-  'co.za', 'co.id', 'co.il', 'com.my', 'com.ph', 'com.vn', 'com.ua', 'com.pl'
+  // second-level registries of country domains
+  'co.uk', 'org.uk', 'ac.uk', 'gov.uk', 'me.uk', 'ltd.uk', 'plc.uk', 'net.uk', 'sch.uk',
+  'com.au', 'net.au', 'org.au', 'edu.au', 'gov.au', 'asn.au', 'id.au',
+  'co.jp', 'or.jp', 'ne.jp', 'ac.jp', 'go.jp', 'ed.jp', 'gr.jp',
+  'co.nz', 'org.nz', 'ac.nz', 'govt.nz', 'net.nz', 'school.nz',
+  'co.in', 'net.in', 'org.in', 'gov.in', 'ac.in', 'edu.in', 'nic.in', 'res.in', 'firm.in', 'gen.in', 'ind.in',
+  'co.kr', 'or.kr', 'ne.kr', 'ac.kr', 'go.kr', 're.kr', 'pe.kr',
+  'com.br', 'net.br', 'org.br', 'gov.br', 'edu.br', 'com.cn', 'net.cn', 'org.cn', 'gov.cn', 'edu.cn', 'ac.cn',
+  'com.mx', 'org.mx', 'gob.mx', 'edu.mx', 'net.mx', 'com.tr', 'org.tr', 'gov.tr', 'edu.tr', 'net.tr', 'gen.tr', 'web.tr', 'biz.tr',
+  'com.sg', 'edu.sg', 'gov.sg', 'org.sg', 'net.sg', 'com.hk', 'org.hk', 'gov.hk', 'edu.hk', 'net.hk',
+  'com.tw', 'org.tw', 'edu.tw', 'gov.tw', 'net.tw', 'com.ar', 'org.ar', 'gob.ar', 'net.ar', 'edu.ar',
+  'co.za', 'org.za', 'gov.za', 'ac.za', 'net.za', 'web.za', 'co.id', 'or.id', 'ac.id', 'go.id', 'web.id',
+  'co.il', 'org.il', 'ac.il', 'gov.il', 'net.il', 'muni.il', 'com.my', 'org.my', 'gov.my', 'edu.my', 'net.my',
+  'com.ph', 'org.ph', 'gov.ph', 'edu.ph', 'net.ph', 'com.vn', 'org.vn', 'gov.vn', 'edu.vn', 'net.vn',
+  'com.ua', 'org.ua', 'gov.ua', 'edu.ua', 'net.ua', 'in.ua', 'kiev.ua',
+  'com.pl', 'org.pl', 'net.pl', 'edu.pl', 'gov.pl', 'waw.pl', 'com.pt', 'org.pt', 'gov.pt', 'edu.pt',
+  'com.es', 'org.es', 'nom.es', 'gob.es', 'edu.es', 'com.gr', 'org.gr', 'gov.gr', 'edu.gr', 'net.gr',
+  'co.at', 'or.at', 'gv.at', 'ac.at', 'co.hu', 'org.hu', 'co.th', 'or.th', 'ac.th', 'go.th', 'in.th', 'net.th',
+  'com.co', 'org.co', 'net.co', 'edu.co', 'gov.co', 'com.pe', 'org.pe', 'gob.pe', 'edu.pe', 'com.ve', 'org.ve',
+  'com.uy', 'com.ec', 'com.gt', 'com.pa', 'com.do', 'com.py', 'com.bo', 'com.ni', 'com.sv', 'com.hn', 'co.cr', 'co.ve',
+  'com.eg', 'org.eg', 'gov.eg', 'edu.eg', 'com.sa', 'org.sa', 'gov.sa', 'edu.sa', 'com.pk', 'org.pk', 'gov.pk', 'edu.pk', 'net.pk',
+  'com.bd', 'org.bd', 'gov.bd', 'edu.bd', 'net.bd', 'com.ng', 'org.ng', 'gov.ng', 'edu.ng', 'com.gh',
+  'co.ke', 'or.ke', 'go.ke', 'ac.ke', 'co.tz', 'co.ug', 'co.zw', 'co.zm', 'co.bw', 'com.np', 'com.lk', 'com.kh', 'com.mm',
+  'com.kw', 'com.qa', 'com.lb', 'com.jo', 'com.om', 'com.bh', 'com.dz', 'com.tn', 'com.ma', 'co.ma', 'com.cy', 'com.mt',
+  // private suffixes, where unrelated people host sites: a cookie must never be
+  // set for the suffix itself, and two sites under it are different sites
+  'github.io', 'gitlab.io', 'herokuapp.com', 'vercel.app', 'netlify.app', 'pages.dev', 'workers.dev', 'web.app',
+  'firebaseapp.com', 'appspot.com', 'blogspot.com', 'azurewebsites.net', 'cloudfront.net', 'glitch.me', 'repl.co',
+  'replit.app', 'replit.dev', 'onrender.com', 'fly.dev', 'surge.sh', 'neocities.org', 'webflow.io', 'railway.app',
+  'deno.dev', 'ngrok.io', 'ngrok-free.app', 'trycloudflare.com', 'duckdns.org', 'ddns.net', 'cloudapp.net',
+  'azureedge.net', 'googleusercontent.com', 'bubbleapps.io', 'carrd.co', 'notion.site', 'codesandbox.io', 'csb.app',
+  'stackblitz.io', 'webcontainer.io', 'wixsite.com'
 ]);
 
 function b64uEnc(str) {
@@ -420,14 +511,23 @@ function jarCookieName(kind, key, path, name) {
 function parseJarName(rawName) {
   if (!rawName.startsWith(JAR_PREFIX)) return null;
   const parts = rawName.split('.');
-  if (parts.length !== 4) return null;
+  if (parts.length !== 4 && parts.length !== 5) return null;
   const kind = parts[0].slice(JAR_PREFIX.length);
   if (kind !== 'h' && kind !== 's') return null;
   const key = b64uDec(parts[1]);
   const path = b64uDec(parts[2]);
   const name = b64uDec(parts[3]);
   if (!key || !path || !name) return null;
-  return { kind, key, path, name };
+  // A fifth part is a chunk number: one upstream cookie whose value did not fit in
+  // one relay cookie (browsers cap a cookie near 4 KB, and a value stored as
+  // base64url JSON is a third larger than the original) is split over several.
+  let chunk = 0;
+  if (parts.length === 5) {
+    if (!/^\d{1,2}$/.test(parts[4])) return null;
+    chunk = parseInt(parts[4], 10);
+    if (chunk < 1) return null;
+  }
+  return { kind, key, path, name, chunk, base: parts.slice(0, 4).join('.') };
 }
 
 function jarExpireHeader(name) {
@@ -437,26 +537,50 @@ function jarExpireHeader(name) {
 // `forHost` (a lowercase hostname) skips decoding the cookies of other sites -
 // they still count toward the size budget, but a visitor with many sites'
 // cookies does not pay to decode them all on every request.
+function decodeJarRecord(text) {
+  const json = b64uDec(text);
+  if (!json) return null;
+  let v;
+  try {
+    v = JSON.parse(json);
+  } catch {
+    return null;
+  }
+  if (!Array.isArray(v) || typeof v[0] !== 'string') return null;
+  return v;
+}
+
 function loadJar(request, forHost) {
   const jar = { records: [], raw: new Map(), ops: [], touched: new Set() };
+  const bases = new Map();   // base relay-cookie name -> { meta, parts }
   for (const [rawName, value] of parseCookieHeader(request.headers.get('Cookie'))) {
     const meta = parseJarName(rawName);
     if (!meta) continue;
     jar.raw.set(rawName, { size: rawName.length + value.length + 3, key: meta.key });
     if (forHost && !(forHost === meta.key || forHost.endsWith('.' + meta.key))) continue;
-    const json = b64uDec(value);
-    if (!json) continue;
-    let v;
-    try {
-      v = JSON.parse(json);
-    } catch {
-      continue;
+    let entry = bases.get(meta.base);
+    if (!entry) {
+      entry = { meta: null, parts: [] };
+      bases.set(meta.base, entry);
     }
-    if (!Array.isArray(v) || typeof v[0] !== 'string') continue;
+    entry.parts[meta.chunk] = value;
+    if (meta.chunk === 0) entry.meta = meta;
+  }
+  for (const [base, entry] of bases) {
+    const meta = entry.meta;
+    if (!meta) continue;                       // chunks without their first part
+    let v = null;
+    if (entry.parts.length > 1) {
+      let whole = true;
+      for (let i = 0; i < entry.parts.length; i++) if (typeof entry.parts[i] !== 'string') whole = false;
+      if (whole) v = decodeJarRecord(entry.parts.join(''));
+    }
+    if (!v) v = decodeJarRecord(entry.parts[0]);   // a single cookie, or a stale chunk set
+    if (!v) continue;
     jar.records.push({
       kind: meta.kind, key: meta.key, path: meta.path, name: meta.name, value: v[0],
       exp: Number(v[1]) || 0, secure: v[2] ? 1 : 0, hostOnly: v[3] ? 1 : 0,
-      sameSite: v[4] === 0 ? 0 : v[4] === 2 ? 2 : 1, rawName
+      sameSite: v[4] === 0 ? 0 : v[4] === 2 ? 2 : 1, rawName: base
     });
   }
   return jar;
@@ -562,36 +686,68 @@ function getSetCookies(headers) {
 }
 
 // Turn each upstream Set-Cookie into one relay Set-Cookie (set or expire).
-function storeSetCookies(jar, target, lines) {
+function storeSetCookies(jar, target, lines, persistMs) {
   const now = Date.now();
   for (const line of lines) {
     const c = parseSetCookie(line, target, now);
     if (!c) continue;
+    // Settings -> Privacy -> Keep sign-ins: a session cookie (no expiry) is kept
+    // for persistMs instead of until the browser closes.
+    if (persistMs && !c.exp && !c.del) c.exp = now + persistMs;
     const kind = c.httpOnly ? 'h' : 's';
     const nameK = jarCookieName(kind, c.key, c.path, c.name);
     const nameO = jarCookieName(kind === 'h' ? 's' : 'h', c.key, c.path, c.name);
+    // Every relay cookie that belongs to one upstream cookie: the base one and its
+    // numbered chunks.
+    const family = (base) => {
+      const out = [];
+      for (const n of jar.raw.keys()) {
+        if (n === base || (n.startsWith(base + '.') && /^\d{1,2}$/.test(n.slice(base.length + 1)))) out.push(n);
+      }
+      return out;
+    };
     if (c.del) {
       // Always expire both flavours: a concurrent response may have set one
       // that this request's Cookie header does not show yet.
-      jar.ops.push(jarExpireHeader(nameK), jarExpireHeader(nameO));
-      jar.raw.delete(nameK);
-      jar.raw.delete(nameO);
+      for (const base of [nameK, nameO]) {
+        jar.ops.push(jarExpireHeader(base));
+        for (const n of family(base)) {
+          if (n !== base) jar.ops.push(jarExpireHeader(n));
+          jar.raw.delete(n);
+        }
+        jar.raw.delete(base);
+      }
       continue;
     }
-    if (jar.raw.has(nameO)) {                      // the same cookie, other flavour
-      jar.ops.push(jarExpireHeader(nameO));
-      jar.raw.delete(nameO);
+    for (const n of family(nameO)) {               // the same cookie, other flavour
+      jar.ops.push(jarExpireHeader(n));
+      jar.raw.delete(n);
     }
-    const value = b64uEnc(JSON.stringify([c.value, c.exp, c.secure ? 1 : 0, c.hostOnly ? 1 : 0, c.sameSite]));
-    const size = nameK.length + value.length + 3;
-    if (size > JAR_COOKIE_MAX) continue;           // too big for one cookie: dropped
+    const full = b64uEnc(JSON.stringify([c.value, c.exp, c.secure ? 1 : 0, c.hostOnly ? 1 : 0, c.sameSite]));
+    const room = JAR_COOKIE_MAX - nameK.length - 8;
+    if (room < 200) continue;
+    const pieces = [];
+    for (let i = 0; i < full.length; i += room) pieces.push(full.slice(i, i + room));
+    if (pieces.length > JAR_MAX_CHUNKS) continue;  // too big even in pieces: dropped
+    const names = pieces.map((_, i) => (i === 0 ? nameK : nameK + '.' + i));
+    let total = 0;
+    names.forEach((n, i) => { total += n.length + pieces[i].length + 3; });
+    const own = new Set(family(nameK));
     let siteSize = 0;
-    for (const [n, m] of jar.raw) if (m.key === c.key && n !== nameK) siteSize += m.size;
-    if (siteSize + size > JAR_SITE_MAX) continue;  // one site cannot hog the budget
+    for (const [n, m] of jar.raw) if (m.key === c.key && !own.has(n)) siteSize += m.size;
+    if (siteSize + total > JAR_SITE_MAX) continue; // one site cannot hog the budget
+    for (const n of own) {                         // chunks the new value no longer needs
+      if (names.indexOf(n) === -1) {
+        jar.ops.push(jarExpireHeader(n));
+        jar.raw.delete(n);
+      }
+    }
     let attrs = '; Path=/; Secure; SameSite=Lax' + (httpOnly(kind) ? '; HttpOnly' : '');
     if (c.exp) attrs += '; Max-Age=' + Math.max(1, Math.floor((c.exp - now) / 1000));
-    jar.ops.push(nameK + '=' + value + attrs);
-    jar.raw.set(nameK, { size, key: c.key });
+    names.forEach((n, i) => {
+      jar.ops.push(n + '=' + pieces[i] + attrs);
+      jar.raw.set(n, { size: n.length + pieces[i].length + 3, key: c.key });
+    });
     jar.touched.add(c.key);
   }
 }
@@ -652,7 +808,7 @@ function recoverStatus(request) {
 // always carries ?redirect=, is the relay's. A POST is judged the same way: the
 // relay's own forms post from the relay's own pages, a proxied site's form
 // posts from a proxied page.
-const RELAY_ROUTE_PATHS = new Set(['/', '/login', '/logout', '/cookies', SETTINGS_PATH]);
+const RELAY_ROUTE_PATHS = new Set(['/', '/login', '/logout', '/cookies', SETTINGS_PATH, SPEED_PATH]);
 
 function looksLikeProxiedPageReferer(request, proxyOrigin) {
   const ref = request.headers.get('Referer');
@@ -669,6 +825,9 @@ function looksLikeProxiedPageReferer(request, proxyOrigin) {
 
 function isRelayOwnRequest(request, url, proxyOrigin) {
   if (url.searchParams.has('redirect') || url.searchParams.has('error')) return true;
+  // The panel's "Full test" opens /speedtest?from=panel: a bare /speedtest asked for
+  // from a proxied page would be read as that site's escaped link.
+  if (url.pathname === SPEED_PATH && url.searchParams.has('from')) return true;
   // The debug panel's "Mode" button and the settings redirects come from a
   // proxied page / carry a note: those are the relay's own.
   if (url.pathname === SETTINGS_PATH && (url.searchParams.has('site') || url.searchParams.has('note'))) return true;
@@ -799,7 +958,7 @@ self.addEventListener('install', (event) => {
       // so routing them statically skips waking the worker at all — a
       // visible difference on phones, where each SW wake-up adds latency
       // to the homepage and to the SW's own update checks.
-      const ownPaths = ['/', '/login', '/logout', '/cookies', '/__relay_ip', '/__relay_debug', '/__proxy_sw.js', '${INJECT_PATH}', '${SETTINGS_PATH}'];
+      const ownPaths = ['/', '/login', '/logout', '/cookies', '/__relay_ip', '/__relay_debug', '/__proxy_sw.js', '${INJECT_PATH}', '${SETTINGS_PATH}', '${SPEED_PATH}', '${SPEED_API}*'];
       for (const p of ownPaths) {
         try {
           const r2 = event.addRoutes({ condition: { urlPattern: { pathname: p } }, source: 'network' });
@@ -833,7 +992,7 @@ self.addEventListener('fetch', (event) => {
 
   // The relay's own pages: the server decides whether one is the relay's or a
   // proxied site's escaped link of the same name.
-  if (url.pathname === '/login' || url.pathname === '/logout' || url.pathname === '/cookies' || url.pathname === '/__relay_ip' || url.pathname === '/__relay_debug' || url.pathname === '${INJECT_PATH}' || url.pathname === '${SETTINGS_PATH}') return;
+  if (url.pathname === '/login' || url.pathname === '/logout' || url.pathname === '/cookies' || url.pathname === '/__relay_ip' || url.pathname === '/__relay_debug' || url.pathname === '${INJECT_PATH}' || url.pathname === '${SETTINGS_PATH}' || url.pathname === '${SPEED_PATH}' || url.pathname.indexOf('${SPEED_API}') === 0) return;
 
   // Already correctly path-embedded, or the SW script/root usage page — leave alone.
   if (/^\\/https?:\\/\\//.test(url.pathname)) return;
@@ -1553,6 +1712,1110 @@ function buildHomeHtml(hasPassword) {
   return html;
 }
 
+// ---- Speed test ---------------------------------------------------------------
+// The page (/speedtest) measures the relay one hop at a time, so a slow number can
+// be pinned to a hop instead of guessed at:
+//   ping   browser <-> Cloudflare edge <-> Worker (and where the edge is)
+//   down   Worker -> browser throughput (random bytes made in the Worker)
+//   up     browser -> Worker throughput (bytes counted and dropped)
+//   fetch  Worker -> a site: time to first byte and speed, measured IN the Worker
+//   ws     a WebSocket echo in the Worker (the browser <-> Worker round trip)
+// Everything sits behind the password gate, and a request that declares itself
+// cross-site is refused (a page on another site must not be able to make the relay
+// stream megabytes at you).
+// The bytes the speed test downloads. One 8 MB buffer, built once per isolate from a
+// random 64 KB block (a memcpy fill, so a cold start costs next to no CPU), and handed
+// to the runtime as a plain body: no per-chunk JavaScript runs while it is sent, so the
+// Worker's own CPU cannot be what a fast line measures. octet-stream, no-transform.
+let SPEED_BUF = null;
+function speedBuffer() {
+  if (!SPEED_BUF) {
+    const block = new Uint8Array(65536);
+    crypto.getRandomValues(block);
+    SPEED_BUF = new Uint8Array(8388608);
+    for (let i = 0; i < SPEED_BUF.length; i += block.length) SPEED_BUF.set(block, i);
+  }
+  return SPEED_BUF;
+}
+
+function speedJson(obj, status) {
+  return new Response(JSON.stringify(obj), {
+    status: status || 200,
+    headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
+  });
+}
+
+function speedAllowed(request, proxyOrigin) {
+  const sfs = request.headers.get('Sec-Fetch-Site');
+  if (sfs && sfs !== 'same-origin' && sfs !== 'none') return false;
+  const origin = request.headers.get('Origin');
+  if (origin && origin !== proxyOrigin) return false;
+  return true;
+}
+
+// ---- Fast.com servers ---------------------------------------------------------
+// Fast.com (Netflix) measures against Netflix's own cache servers, which makes a far
+// better reference than a test file on one CDN. Its page carries a token; with it the
+// API names a few servers (targets), each with a signed URL. The Worker asks for them
+// (so the browser needs no key and no CORS to the API) and hands back the download
+// URLs; the speed test then reads them directly (your own line) and through the relay
+// (the proxy path) and compares the two. The token is read from fast.com's script, with
+// the long-published public token as a fallback; targets are cached for two minutes and
+// only Netflix hostnames are accepted.
+const FAST_FALLBACK_TOKEN = 'YXNkZmFzZGxmbnNkYWZoYXNkZmhrYWxm';
+const FAST_HOSTS = /(^|\.)(nflxvideo\.net|netflix\.com)$/i;
+let fastCache = { at: 0, value: null };
+let fastInflight = null;
+
+async function fastToken() {
+  try {
+    const home = await fetchWithTimeout('https://fast.com/', { headers: { 'User-Agent': FALLBACK_USER_AGENT, 'Accept': 'text/html' } }, 5000);
+    const m = /src="(\/app-[^"]+\.js)"/.exec(await home.text());
+    if (m) {
+      const js = await fetchWithTimeout('https://fast.com' + m[1], { headers: { 'User-Agent': FALLBACK_USER_AGENT } }, 5000);
+      const t = /token:"([^"]+)"/.exec(await js.text());
+      if (t) return t[1];
+    }
+  } catch {
+    // use the fallback token
+  }
+  return FAST_FALLBACK_TOKEN;
+}
+
+async function fastTargets() {
+  const now = Date.now();
+  if (fastCache.value && now - fastCache.at < 120000) return fastCache.value;
+  if (fastInflight) return fastInflight;
+  fastInflight = (async () => {
+    const token = await fastToken();
+    const res = await fetchWithTimeout('https://api.fast.com/netflix/speedtest/v2?https=true&token=' + encodeURIComponent(token) + '&urlCount=5',
+      { headers: { 'User-Agent': FALLBACK_USER_AGENT, 'Accept': 'application/json' } }, 8000);
+    if (!res.ok) throw new Error('fast.com answered HTTP ' + res.status);
+    const j = await res.json();
+    const targets = [];
+    for (const t of (j && j.targets) || []) {
+      try {
+        const u = new URL(String(t.url || ''));
+        if (u.protocol !== 'https:' || !FAST_HOSTS.test(u.hostname) || isBlockedTarget(u.hostname)) continue;
+        u.pathname = u.pathname.replace(/\/+$/, '') + '/range/0-26214400';
+        const loc = t.location || {};
+        targets.push({ url: u.href, city: String(loc.city || ''), country: String(loc.country || '') });
+      } catch {
+        // skip a malformed target
+      }
+    }
+    if (!targets.length) throw new Error('fast.com returned no usable servers');
+    const c = (j && j.client && j.client.location) || {};
+    const value = { targets, client: { city: String(c.city || ''), country: String(c.country || '') } };
+    fastCache = { at: Date.now(), value };
+    return value;
+  })();
+  try {
+    return await fastInflight;
+  } finally {
+    fastInflight = null;
+  }
+}
+
+async function handleSpeedApi(request, url, proxyOrigin) {
+  if (!speedAllowed(request, proxyOrigin)) return forbiddenPage();
+  const op = url.pathname.slice(SPEED_API.length);
+  const cf = request.cf || {};
+
+  if (op === 'ping' && (request.method === 'GET' || request.method === 'HEAD')) {
+    return speedJson({
+      ok: true, colo: cf.colo || null, country: cf.country || null, city: cf.city || null,
+      asn: cf.asn || null, org: cf.asOrganization || null, http: cf.httpProtocol || null, tls: cf.tlsVersion || null
+    });
+  }
+
+  if (op === 'down' && request.method === 'GET') {
+    const total = Math.max(1, Math.min(8388608, parseInt(url.searchParams.get('bytes') || '1048576', 10) || 1048576));
+    return new Response(speedBuffer().slice(0, total), {
+      status: 200,
+      headers: { 'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store, no-transform', 'X-Content-Type-Options': 'nosniff' }
+    });
+  }
+
+  if (op === 'fast' && request.method === 'GET') {
+    try {
+      return speedJson(Object.assign({ ok: true }, await fastTargets()));
+    } catch (err) {
+      return speedJson({ ok: false, error: String((err && err.message) || err).slice(0, 200) }, 502);
+    }
+  }
+
+  if (op === 'up' && request.method === 'POST') {
+    const t0 = Date.now();
+    let bytes = 0;
+    if (request.body) {
+      const reader = request.body.getReader();
+      for (;;) {
+        const r = await reader.read();
+        if (r.done) break;
+        bytes += r.value.length;
+        if (bytes > 64 * 1024 * 1024) {
+          try { await reader.cancel(); } catch { /* done */ }
+          break;
+        }
+      }
+    }
+    return speedJson({ ok: true, bytes, ms: Date.now() - t0 });
+  }
+
+  if (op === 'fetch' && request.method === 'GET') {
+    let target;
+    try {
+      target = new URL(url.searchParams.get('url') || '');
+    } catch {
+      return speedJson({ ok: false, error: 'bad address' }, 400);
+    }
+    if (!/^https?:$/.test(target.protocol) || target.host === url.host || isBlockedTarget(target.hostname)) {
+      return speedJson({ ok: false, error: 'address not allowed' }, 400);
+    }
+    const cap = Math.max(1000, Math.min(8 * 1024 * 1024, parseInt(url.searchParams.get('bytes') || '2000000', 10) || 2000000));
+    const t0 = Date.now();
+    try {
+      const res = await fetchWithTimeout(target.href, {
+        method: 'GET',
+        redirect: 'follow',
+        headers: { 'User-Agent': request.headers.get('User-Agent') || FALLBACK_USER_AGENT, 'Accept': '*/*', 'Cache-Control': 'no-cache' },
+        cf: { cacheTtl: 0 }
+      }, 15000);
+      const ttfb = Date.now() - t0;
+      let bytes = 0;
+      if (res.body) {
+        const reader = res.body.getReader();
+        for (;;) {
+          const r = await reader.read();
+          if (r.done) break;
+          bytes += r.value.length;
+          if (bytes >= cap) {
+            try { await reader.cancel(); } catch { /* done */ }
+            break;
+          }
+        }
+      }
+      const total = Date.now() - t0;
+      return speedJson({
+        ok: true, status: res.status, finalUrl: res.url || target.href, ttfb, total, bytes,
+        mbps: total > ttfb && bytes > 50000 ? (bytes * 8) / ((total - ttfb) / 1000) / 1e6 : null,
+        type: res.headers.get('content-type') || '', colo: cf.colo || null
+      });
+    } catch (err) {
+      return speedJson({ ok: false, error: String((err && err.message) || err).slice(0, 200), ttfb: Date.now() - t0 });
+    }
+  }
+
+  return speedJson({ ok: false, error: 'unknown operation' }, 404);
+}
+
+// A WebSocket that sends every message straight back, for round-trip timing.
+function speedWsEcho(request, proxyOrigin) {
+  if (!speedAllowed(request, proxyOrigin)) return forbiddenPage();
+  const [client, server] = Object.values(new WebSocketPair());
+  server.accept();
+  server.addEventListener('message', (e) => {
+    try {
+      const size = typeof e.data === 'string' ? e.data.length : (e.data.byteLength || 0);
+      if (size > 65536) {
+        wsSafeClose(server, 4009, 'message too big');
+        return;
+      }
+      server.send(e.data);
+    } catch {
+      // the other side is gone
+    }
+  });
+  server.addEventListener('close', (e) => wsSafeClose(server, e.code, e.reason));
+  return new Response(null, { status: 101, webSocket: client });
+}
+
+function speedPage() {
+  return `<!doctype html>
+<html lang="en" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#FFFFFF">
+<title>Relay — Speed test</title>
+<script>try{var t=localStorage.getItem('relay-theme');if(t==='dark'||t==='light')document.documentElement.setAttribute('data-theme',t);}catch(e){}</script>
+<style>
+  :root { --bg:#FFFFFF; --surface:#F6F6F5; --border:#E1E1DE; --text:#131316; --text-dim:#6C6C72; --accent:#2547F4; --warn:#C7431E; --good:#1A7F4B; }
+  html[data-theme="dark"] { --bg:#0A0A0C; --surface:#151517; --border:#29292D; --text:#F1F1EF; --text-dim:#8B8B91; --accent:#6C89FF; --warn:#FF8A63; --good:#4CC38A; }
+  * { box-sizing: border-box; }
+  button, a, input, textarea { touch-action: manipulation; }
+  body { margin:0; background:var(--bg); color:var(--text); font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif; -webkit-tap-highlight-color:transparent; }
+  .wrap { max-width:720px; margin:0 auto; padding:max(28px, env(safe-area-inset-top)) max(20px, env(safe-area-inset-right)) max(60px, calc(40px + env(safe-area-inset-bottom))) max(20px, env(safe-area-inset-left)); }
+  .top a { color:var(--text-dim); text-decoration:none; font-family:ui-monospace,monospace; font-size:13px; letter-spacing:.08em; text-transform:uppercase; }
+  h1 { font-size:28px; margin:18px 0 10px; letter-spacing:-0.02em; }
+  h2 { font-size:14px; margin:0 0 8px; text-transform:uppercase; letter-spacing:.08em; font-family:ui-monospace,monospace; color:var(--accent); font-weight:500; }
+  section { border-top:1px solid var(--border); padding:18px 0; }
+  p { font-size:14px; line-height:1.5; color:var(--text-dim); margin:0 0 12px; }
+  .sub { font-size:12px; color:var(--text-dim); }
+  button, .btn { border:1px solid var(--border); background:var(--surface); color:var(--text); border-radius:4px; padding:10px 16px; cursor:pointer; font-size:14px; font-family:inherit; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+  button:disabled { opacity:.5; cursor:default; }
+  .actions { display:flex; flex-wrap:wrap; gap:10px; margin:12px 0 0; }
+  label { display:inline-flex; align-items:center; gap:6px; font-size:14px; margin:0 14px 6px 0; }
+  textarea, input[type=text] { width:100%; border:1px solid var(--border); background:var(--surface); color:var(--text); border-radius:4px; padding:10px 12px; font-size:14px; font-family:ui-monospace,monospace; }
+  table { width:100%; border-collapse:collapse; font-size:13px; margin:6px 0 4px; }
+  td, th { text-align:left; padding:7px 6px; border-bottom:1px solid var(--border); vertical-align:top; word-break:break-word; }
+  th { color:var(--text-dim); font-weight:500; font-size:12px; }
+  td.num, th.num { text-align:right; white-space:nowrap; font-family:ui-monospace,monospace; }
+  .status { font-family:ui-monospace,monospace; font-size:13px; color:var(--text-dim); min-height:20px; margin-top:10px; }
+  .bar { height:4px; background:var(--border); border-radius:2px; overflow:hidden; margin-top:8px; }
+  .bar > div { height:100%; width:0; background:var(--accent); transition:width .2s; }
+  .good { color:var(--good); } .warn { color:var(--warn); }
+  .verdict li { font-size:14px; line-height:1.5; margin:0 0 6px; }
+  .scroll { overflow-x:auto; }
+  .big { font-size:22px; font-weight:600; margin:4px 0 10px; letter-spacing:-0.01em; line-height:1.35; }
+  .big small { font-size:13px; font-weight:400; color:var(--text-dim); }
+  select { border:1px solid var(--border); background:var(--surface); color:var(--text); border-radius:4px; padding:6px 8px; font-size:14px; font-family:inherit; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top"><a href="/settings">&larr; Settings</a></div>
+  <h1>Speed test</h1>
+  <p>Measures the relay one hop at a time: your connection to Cloudflare, the Worker's download and upload speed, Cloudflare to the sites you list (compared with reaching them directly), and a WebSocket round trip, which is what multiplayer games feel. It moves as much data as your connection carries in about fifteen seconds, bounded by the data limit below. Nothing is stored.</p>
+
+  <section>
+    <h2>What to run</h2>
+    <label><input type="checkbox" id="gLat" checked> Latency</label>
+    <label><input type="checkbox" id="gXfer" checked> Download / upload</label>
+    <label><input type="checkbox" id="gProxy" checked> Fast.com / file</label>
+    <label><input type="checkbox" id="gSites" checked> Sites</label>
+    <label><input type="checkbox" id="gWs" checked> WebSocket</label>
+    <p class="sub" style="margin-top:10px">Sites to compare, one address per line (up to 6). Each is timed directly from your browser, through the relay, and from the Worker.</p>
+    <textarea id="siteList" rows="4" spellcheck="false" autocapitalize="none" autocorrect="off">https://example.com/
+https://www.wikipedia.org/
+https://www.cloudflare.com/cdn-cgi/trace</textarea>
+    <label style="margin-top:8px"><input type="checkbox" id="bust" checked> add a cache-busting parameter</label>
+    <p class="sub" style="margin:10px 0 6px">Optional: a WebSocket echo server to time through the relay's bridge (the full path a game uses).</p>
+    <input type="text" id="wsCustom" placeholder="wss://ws.postman-echo.com/raw" spellcheck="false" autocapitalize="none" autocorrect="off">
+    <p class="sub" style="margin:10px 0 6px">Source for the proxy measurement: <b>fast.com</b> (Netflix's servers; also reads your own line directly, for comparison) or the address of any big file pulled through the relay. Empty skips it.</p>
+    <input type="text" id="proxyFile" value="fast.com" spellcheck="false" autocapitalize="none" autocorrect="off">
+    <label style="margin-top:10px">Data limit per stage <select id="dataCap"><option value="100">100 MB</option><option value="500" selected>500 MB</option><option value="2000">2 GB</option><option value="8000">8 GB</option></select></label>
+    <div class="actions">
+      <button class="primary" id="runBtn" type="button">Run test</button>
+      <button id="stopBtn" type="button" disabled>Stop</button>
+      <button id="copyBtn" type="button" disabled>Copy results</button>
+    </div>
+    <div class="status" id="status"></div>
+    <div class="bar"><div id="barFill"></div></div>
+  </section>
+
+  <section id="sLat" hidden><h2>Latency</h2><div id="rLat"></div></section>
+  <section id="sXfer" hidden><h2>Download and upload</h2><div id="rXfer"></div></section>
+  <section id="sProxy" hidden><h2>Through the relay: Fast.com or a real file</h2><div id="rProxy"></div></section>
+  <section id="sSites" hidden><h2>Sites</h2><div class="scroll" id="rSites"></div></section>
+  <section id="sWs" hidden><h2>WebSocket round trip</h2><div id="rWs"></div></section>
+  <section id="sVerdict" hidden><h2>What this means</h2><ul class="verdict" id="rVerdict" style="padding-left:18px;margin:0"></ul></section>
+</div>
+
+<script>
+(function () {
+  var $ = function (id) { return document.getElementById(id); };
+  var running = false;
+  var ctl = null;
+  var report = [];
+  var R = {};
+
+  function now() { return performance.now(); }
+  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function esc(s) { return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;'); }
+  function median(a) {
+    if (!a.length) return null;
+    var b = a.slice().sort(function (x, y) { return x - y; });
+    var m = Math.floor(b.length / 2);
+    return b.length % 2 ? b[m] : (b[m - 1] + b[m]) / 2;
+  }
+  function ms(v) { return v == null ? 'n/a' : (v < 10 ? v.toFixed(1) : String(Math.round(v))) + ' ms'; }
+  function mbps(v) {
+    if (v == null || !isFinite(v)) return 'n/a';
+    if (v >= 1000) return (v / 1000).toFixed(2) + ' Gbit/s';
+    return (v < 10 ? v.toFixed(2) : v.toFixed(1)) + ' Mbit/s';
+  }
+  function both(v) {
+    if (v == null || !isFinite(v)) return 'n/a';
+    var m = v / 8;
+    return mbps(v) + ' (' + (m >= 100 ? Math.round(m) : m.toFixed(1)) + ' MB/s)';
+  }
+  function status(t) { $('status').textContent = t; }
+  function bar(f) { $('barFill').style.width = Math.max(0, Math.min(1, f)) * 100 + '%'; }
+  function show(id) { $(id).hidden = false; }
+  function row(label, value, cls) { return '<tr><td>' + esc(label) + '</td><td class="num ' + (cls || '') + '">' + value + '</td></tr>'; }
+  function note(line) { report.push(line); }
+  function signal() { return ctl ? ctl.signal : undefined; }
+
+  // ---- latency ----------------------------------------------------------------
+  async function doLatency() {
+    status('Latency...');
+    var first = null, info = null, times = [];
+    for (var i = 0; i < 12; i++) {
+      var t0 = now();
+      var r = await fetch('/__relay_speed/ping?i=' + i + '&r=' + Math.random(), { cache: 'no-store', signal: signal() });
+      var j = await r.json();
+      var dt = now() - t0;
+      if (i === 0) { first = dt; info = j; } else { times.push(dt); }
+      bar(0.1 * (i + 1) / 12);
+      await sleep(60);
+    }
+    var jit = 0;
+    for (var k = 1; k < times.length; k++) jit += Math.abs(times[k] - times[k - 1]);
+    jit = times.length > 1 ? jit / (times.length - 1) : 0;
+    R.lat = { first: first, min: Math.min.apply(null, times), median: median(times), max: Math.max.apply(null, times), jitter: jit, info: info || {} };
+    var inf = R.lat.info;
+    var html = '<table>' +
+      row('Cloudflare location serving you', esc(inf.colo || 'unknown') + (inf.country ? ' (' + esc(inf.country) + (inf.city ? ', ' + esc(inf.city) : '') + ')' : '')) +
+      row('Your network', esc(inf.org || 'unknown')) +
+      row('Connection', esc((inf.http || '?') + ' / ' + (inf.tls || '?'))) +
+      row('First request (includes connecting)', ms(first)) +
+      row('Round trip: best', ms(R.lat.min)) +
+      row('Round trip: typical (median)', ms(R.lat.median), R.lat.median < 80 ? 'good' : (R.lat.median > 150 ? 'warn' : '')) +
+      row('Round trip: worst', ms(R.lat.max)) +
+      row('Jitter (average change between requests)', ms(jit), jit > 30 ? 'warn' : '') + '</table>';
+    $('rLat').innerHTML = html;
+    show('sLat');
+    note('Latency: edge ' + (inf.colo || '?') + ', first ' + ms(first) + ', best ' + ms(R.lat.min) + ', median ' + ms(R.lat.median) + ', worst ' + ms(R.lat.max) + ', jitter ' + ms(jit) + ', ' + (inf.http || '?') + ', network ' + (inf.org || '?'));
+  }
+
+  // ---- download / upload ------------------------------------------------------
+  // Time-boxed: several connections run for a few seconds, the first part is skipped
+  // as ramp-up, and what moved afterwards is divided by the time it took. That gives a
+  // rate (Mbit/s, Gbit/s) instead of the time of one fixed-size file. Every stage also
+  // stops at the data limit, has a stall guard (aborted 2.5 s after its time is up) and
+  // keeps the reason of a failure, so an empty result says why instead of showing zero.
+  var UPBUF = null;
+  function upBuffer() {
+    if (!UPBUF) {
+      UPBUF = new Uint8Array(8388608);
+      for (var i = 0; i < UPBUF.length; i += 65536) crypto.getRandomValues(UPBUF.subarray(i, i + 65536));
+    }
+    return UPBUF;
+  }
+  function capBytes() { return (parseInt($('dataCap').value, 10) || 500) * 1048576; }
+  function stopErr() { var e = new Error('Stopped'); e.name = 'AbortError'; return e; }
+  function megabytes(b) { return (b / 1048576).toFixed(b < 10485760 ? 1 : 0) + ' MB'; }
+  function failText(r) { return 'failed (' + esc(r.err || (r.status ? 'HTTP ' + r.status : 'no data came back')) + ')'; }
+  function rate(r) { return r.sustained != null ? both(r.sustained) : '<span class="warn">' + failText(r) + '</span>'; }
+  function summarize(samples, total, elapsed, fails, httpStatus, err) {
+    var fail = { bytes: total, seconds: elapsed / 1000, sustained: null, peak: null, fails: fails, status: httpStatus, err: err };
+    if (!total) return fail;
+    var t0 = samples[0][0];
+    var skip = Math.min(800, elapsed * 0.15);
+    var base = samples[0];
+    for (var i = 0; i < samples.length; i++) {
+      if (samples[i][0] - t0 >= skip) { base = samples[i]; break; }
+    }
+    var last = samples[samples.length - 1];
+    var dt = (last[0] - base[0]) / 1000;
+    var sustained = dt > 0.2 ? (last[1] - base[1]) * 8 / dt / 1e6 : null;
+    if (sustained == null && elapsed > 50) sustained = total * 8 / (elapsed / 1000) / 1e6;
+    var peak = null;
+    for (var a = 0; a < samples.length; a++) {
+      for (var b = a + 1; b < samples.length; b++) {
+        var w = (samples[b][0] - samples[a][0]) / 1000;
+        if (w >= 1) {
+          var m = (samples[b][1] - samples[a][1]) * 8 / w / 1e6;
+          if (peak == null || m > peak) peak = m;
+          break;
+        }
+      }
+    }
+    if (peak == null || (sustained != null && peak < sustained)) peak = sustained;
+    fail.sustained = sustained;
+    fail.peak = peak;
+    return fail;
+  }
+  async function timedStreams(makeUrl, streams, ms, maxBytes) {
+    var outer = signal();
+    var inner = new AbortController();
+    if (outer) outer.addEventListener('abort', function () { inner.abort(); });
+    var guard = setTimeout(function () { inner.abort(); }, ms + 2500);
+    var t0 = now();
+    var end = t0 + ms;
+    var total = 0;
+    var fails = 0;
+    var lastStatus = null;
+    var lastErr = '';
+    var samples = [[t0, 0]];
+    var timer = setInterval(function () { samples.push([now(), total]); }, 250);
+    async function worker() {
+      while (now() < end && fails < 3 && total < maxBytes && !inner.signal.aborted) {
+        try {
+          var r = await fetch(makeUrl(), { cache: 'no-store', signal: inner.signal });
+          lastStatus = r.status;
+          if (!r.ok || !r.body) {
+            fails++;
+            lastErr = 'HTTP ' + r.status;
+            try { if (r.body) r.body.cancel(); } catch (e) {}
+            continue;
+          }
+          var reader = r.body.getReader();
+          for (;;) {
+            var c = await reader.read();
+            if (c.done) break;
+            total += c.value.length;
+            if (now() >= end || total >= maxBytes) {
+              try { await reader.cancel(); } catch (e) {}
+              break;
+            }
+          }
+        } catch (e) {
+          if (inner.signal.aborted) return;
+          fails++;
+          lastErr = (e && e.message) || 'network error';
+          await sleep(150);
+        }
+      }
+    }
+    var list = [];
+    for (var i = 0; i < streams; i++) list.push(worker());
+    await Promise.all(list);
+    clearInterval(timer);
+    clearTimeout(guard);
+    var tEnd = now();
+    samples.push([tEnd, total]);
+    if (outer && outer.aborted) throw stopErr();
+    return summarize(samples, total, tEnd - t0, fails, lastStatus, lastErr);
+  }
+  async function timedUpload(streams, ms, maxBytes) {
+    var outer = signal();
+    var inner = new AbortController();
+    if (outer) outer.addEventListener('abort', function () { inner.abort(); });
+    var guard = setTimeout(function () { inner.abort(); }, ms + 2500);
+    var buf = upBuffer();
+    var t0 = now();
+    var end = t0 + ms;
+    var done = 0;
+    var lastDone = t0;
+    var fails = 0;
+    var lastStatus = null;
+    var lastErr = '';
+    async function worker() {
+      var size = 524288;
+      while (now() < end && fails < 3 && done < maxBytes && !inner.signal.aborted) {
+        try {
+          var s0 = now();
+          var r = await fetch('/__relay_speed/up', { method: 'POST', body: buf.subarray(0, size), headers: { 'Content-Type': 'application/octet-stream' }, cache: 'no-store', signal: inner.signal });
+          lastStatus = r.status;
+          var j = await r.json();
+          if (!r.ok || !j || !j.ok) { fails++; lastErr = 'HTTP ' + r.status; continue; }
+          var got = j.bytes || size;
+          var n = now();
+          done += got;
+          lastDone = n;
+          size = Math.max(262144, Math.min(8388608, Math.round(got / (Math.max(n - s0, 1) / 1000) * 0.5)));
+        } catch (e) {
+          if (inner.signal.aborted) return;
+          fails++;
+          lastErr = (e && e.message) || 'network error';
+          await sleep(150);
+        }
+      }
+    }
+    var list = [];
+    for (var i = 0; i < streams; i++) list.push(worker());
+    await Promise.all(list);
+    clearTimeout(guard);
+    if (outer && outer.aborted) throw stopErr();
+    var dt = (lastDone - t0) / 1000;
+    var r2 = dt > 0.15 && done ? done * 8 / dt / 1e6 : null;
+    return { bytes: done, seconds: dt, sustained: r2, peak: r2, fails: fails, status: lastStatus, err: lastErr };
+  }
+  async function doTransfer() {
+    var cap = capBytes();
+    var url = function () { return '/__relay_speed/down?bytes=8388608&r=' + Math.random(); };
+    status('Download, one connection (3 s)...');
+    var one = await timedStreams(url, 1, 3000, cap);
+    bar(0.15);
+    status('Download, 6 connections (5 s)...');
+    var many = await timedStreams(url, 6, 5000, cap);
+    bar(0.28);
+    status('Upload, 4 connections (4 s)...');
+    var up = await timedUpload(4, 4000, cap);
+    bar(0.4);
+    var best = Math.max(one.sustained || 0, many.sustained || 0) || null;
+    R.xfer = { down: { mbps: one.sustained }, par: { mbps: many.sustained }, up: { mbps: up.sustained }, best: best, peak: many.peak };
+    var head = best != null
+      ? '<div class="big">Download ' + both(best) + '<br>Upload ' + rate(up) +
+        '<br><small>peak download second: ' + mbps(Math.max(one.peak || 0, many.peak || 0) || null) + '</small></div>'
+      : '<p class="warn">No download data came back from the Worker: ' + failText(many.bytes ? many : (one.err ? one : many)) + '.</p>';
+    var html = head + '<table>' +
+      row('Download, one connection (sustained)', rate(one)) +
+      row('Download, one connection (best second)', mbps(one.peak)) +
+      row('Download, 6 connections (sustained)', rate(many), many.sustained > 25 ? 'good' : (many.sustained != null && many.sustained < 5 ? 'warn' : '')) +
+      row('Download, 6 connections (best second)', mbps(many.peak)) +
+      row('Upload, 4 connections (sustained)', rate(up), up.sustained != null && up.sustained < 3 ? 'warn' : '') +
+      row('Data moved', megabytes(one.bytes + many.bytes + up.bytes)) +
+      ((one.fails + many.fails + up.fails) ? row('Failed requests', String(one.fails + many.fails + up.fails), 'warn') : '') + '</table>' +
+      '<p class="sub">Rates are sustained speed after a short ramp-up, in megabits per second (Mbit/s, Gbit/s) with megabytes per second in brackets. This is the speed between you and the Worker; the Fast.com section below includes the sites on the other side as well.</p>';
+    $('rXfer').innerHTML = html;
+    show('sXfer');
+    note('Transfer: download ' + (best != null ? both(best) : 'failed (' + (many.err || one.err || 'no data') + ')') + ' (best of one / six connections), upload ' + (up.sustained != null ? both(up.sustained) : 'failed (' + (up.err || 'no data') + ')') + ', peak ' + mbps(many.peak) + ', moved ' + megabytes(one.bytes + many.bytes + up.bytes));
+  }
+  async function fastSource() {
+    var r = await fetch('/__relay_speed/fast', { cache: 'no-store', signal: signal() });
+    var j = null;
+    try { j = await r.json(); } catch (e) {}
+    if (!j || !j.ok || !j.targets || !j.targets.length) throw new Error((j && j.error) || ('HTTP ' + r.status));
+    return j;
+  }
+  async function doProxied() {
+    var u = $('proxyFile').value.trim();
+    if (!u) return;
+    var cap = capBytes();
+    var isFast = u.toLowerCase() === 'fast.com' || u.toLowerCase() === 'fast';
+    var direct = null;
+    var mk;
+    var where;
+    if (isFast) {
+      status('Looking up Fast.com servers...');
+      var src;
+      try {
+        src = await fastSource();
+      } catch (e) {
+        if (e && e.name === 'AbortError') throw e;
+        $('rProxy').innerHTML = '<p class="warn">Fast.com servers are not available right now (' + esc(e && e.message ? e.message : 'unknown') + '). Put the address of a big file in the field above to test the proxy path with that instead.</p>';
+        show('sProxy');
+        note('Fast.com: unavailable (' + (e && e.message) + ')');
+        return;
+      }
+      var urls = src.targets.map(function (t) { return t.url; });
+      var n = 0;
+      var nextUrl = function () { return urls[n++ % urls.length]; };
+      where = src.targets[0].city ? src.targets[0].city + (src.targets[0].country ? ', ' + src.targets[0].country : '') : 'Netflix servers';
+      status('Direct from your browser (4 s)...');
+      direct = await timedStreams(nextUrl, 4, 4000, cap);
+      bar(0.47);
+      mk = function () { return '/' + nextUrl(); };
+    } else {
+      if (u.indexOf('http') !== 0) u = 'https://' + u;
+      mk = function () { return '/' + bust(u); };
+      where = u;
+    }
+    status('Through the relay: one connection (4 s)...');
+    var one = await timedStreams(mk, 1, 4000, cap);
+    bar(0.52);
+    status('Through the relay: 4 connections (5 s)...');
+    var many = await timedStreams(mk, 4, 5000, cap);
+    R.proxy = { one: one, many: many, direct: direct };
+    var best = Math.max(one.sustained || 0, many.sustained || 0) || null;
+    var html;
+    if (best == null) {
+      html = '<p class="warn">Nothing came down through the relay: ' + failText(many.err || many.status ? many : one) + '. ' + (isFast ? '' : 'Check the address: it must be a file big enough to download for a few seconds.') + '</p>';
+    } else {
+      var directBest = direct && direct.sustained != null ? direct.sustained : null;
+      html = '<div class="big">' + (directBest != null ? 'Your line, direct: ' + both(directBest) + '<br>' : '') + 'Through the relay: ' + both(best) +
+        (directBest != null ? '<br><small>the relay delivers ' + Math.round(best / directBest * 100) + '% of your direct speed</small>' : '') + '</div><table>' +
+        (direct ? row('Your line, direct from the browser (4 connections)', rate(direct)) : '') +
+        row('Through the relay, one connection', rate(one)) +
+        row('Through the relay, 4 connections', rate(many)) +
+        row('Through the relay, 4 connections (best second)', mbps(many.peak)) +
+        row('Server', esc(where)) +
+        row('Data moved', megabytes((direct ? direct.bytes : 0) + one.bytes + many.bytes)) +
+        ((one.fails + many.fails) ? row('Failed requests through the relay', String(one.fails + many.fails), 'warn') : '') + '</table>' +
+        '<p class="sub">' + (isFast ? 'The Netflix Fast.com servers. "Direct" is your browser straight to them (the speed of your own connection); "through the relay" is the same files fetched by the Worker and streamed to you, the whole proxy path. If the direct row failed, the servers did not allow the browser to read them (CORS) and only the relay row counts.' : 'A real file, fetched by the Worker from the site and streamed to you: this is the whole proxy path.') + '</p>';
+    }
+    $('rProxy').innerHTML = html;
+    show('sProxy');
+    note((isFast ? 'Fast.com' : 'Proxied file ' + u) + ': ' + (direct ? 'direct ' + (direct.sustained != null ? both(direct.sustained) : 'failed (' + (direct.err || 'no data') + ')') + ', ' : '') + 'through the relay one connection ' + (one.sustained != null ? both(one.sustained) : 'failed (' + (one.err || 'no data') + ')') + ', 4 connections ' + (many.sustained != null ? both(many.sustained) : 'failed (' + (many.err || 'no data') + ')') + ', peak ' + mbps(many.peak));
+  }
+
+  // ---- sites ------------------------------------------------------------------
+  function bust(u) {
+    if (!$('bust').checked) return u;
+    return u + (u.indexOf('?') === -1 ? '?' : '&') + '__speed=' + Math.random().toString(36).slice(2, 10);
+  }
+  async function timeDirect(u) {
+    var t0 = now();
+    try {
+      await fetch(bust(u), { mode: 'no-cors', cache: 'no-store', signal: signal() });
+      return { ttfb: now() - t0 };
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      return { error: 'blocked or failed' };
+    }
+  }
+  async function timeRelay(u) {
+    var t0 = now();
+    try {
+      var r = await fetch('/' + bust(u), { cache: 'no-store', signal: signal() });
+      var ttfb = now() - t0;
+      var buf = await r.arrayBuffer();
+      return { ttfb: ttfb, total: now() - t0, status: r.status, bytes: buf.byteLength };
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      return { error: 'failed' };
+    }
+  }
+  async function timeWorker(u) {
+    try {
+      var r = await fetch('/__relay_speed/fetch?url=' + encodeURIComponent(bust(u)) + '&bytes=2000000', { cache: 'no-store', signal: signal() });
+      return await r.json();
+    } catch (e) {
+      if (e && e.name === 'AbortError') throw e;
+      return { ok: false, error: 'failed' };
+    }
+  }
+  async function doSites() {
+    var urls = $('siteList').value.split('\\n').map(function (l) { return l.trim(); }).filter(function (l) { return l; }).slice(0, 6);
+    var rows = [];
+    R.sites = [];
+    for (var i = 0; i < urls.length; i++) {
+      var u = urls[i];
+      if (u.indexOf('http') !== 0) u = 'https://' + u;
+      status('Site ' + (i + 1) + ' of ' + urls.length + ': ' + u);
+      await timeDirect(u);
+      var d = [], v = [], vt = [], w = [], wt = [];
+      var st = null, bytes = null, err = null;
+      for (var k = 0; k < 3; k++) {
+        var a = await timeDirect(u);
+        if (a.ttfb != null) d.push(a.ttfb);
+        var b = await timeRelay(u);
+        if (b.ttfb != null) { v.push(b.ttfb); vt.push(b.total); st = b.status; bytes = b.bytes; } else { err = b.error; }
+        var c = await timeWorker(u);
+        if (c && c.ok) { w.push(c.ttfb); wt.push(c.total); } else if (c && c.error) { err = c.error; }
+        bar(0.4 + 0.4 * ((i * 3 + k + 1) / (urls.length * 3)));
+      }
+      var dm = median(d), vm = median(v), vtm = median(vt), wm = median(w);
+      var over = dm != null && vm != null ? vm - dm : null;
+      R.sites.push({ url: u, direct: dm, relay: vm, relayTotal: vtm, worker: wm, overhead: over, status: st });
+      rows.push('<tr><td>' + esc(u) + (err && vm == null ? '<div class="sub warn">' + esc(err) + '</div>' : '') + '</td><td class="num">' + ms(dm) + '</td><td class="num">' + ms(vm) + '</td><td class="num">' + ms(vtm) + '</td><td class="num">' + ms(wm) + '</td><td class="num ' + (over != null && over > 250 ? 'warn' : '') + '">' + (over == null ? 'n/a' : (over >= 0 ? '+' : '') + Math.round(over) + ' ms') + '</td></tr>');
+      note('Site ' + u + ': direct ' + ms(dm) + ', via relay first byte ' + ms(vm) + ', via relay total ' + ms(vtm) + ', Worker to site first byte ' + ms(wm) + ', relay overhead ' + (over == null ? 'n/a' : Math.round(over) + ' ms') + (st ? ', HTTP ' + st : ''));
+    }
+    $('rSites').innerHTML = '<table><tr><th>Site</th><th class="num">Direct, first byte</th><th class="num">Via relay, first byte</th><th class="num">Via relay, whole</th><th class="num">Worker to site, first byte</th><th class="num">Relay overhead</th></tr>' + rows.join('') + '</table>' +
+      '<p class="sub">Median of three runs. "Direct" is your browser straight to the site (no-cors, first byte only). The overhead is via-relay minus direct: your connection to Cloudflare plus the Worker\\'s work, minus any shortcut Cloudflare has to the site.</p>';
+    show('sSites');
+  }
+
+  // ---- WebSocket --------------------------------------------------------------
+  function wsEcho(url, count, gap) {
+    return new Promise(function (resolve) {
+      var res = { ok: false, openMs: null, rtts: [], sent: 0, error: null, code: null };
+      var ws, timer, t0 = now();
+      try { ws = new WebSocket(url); } catch (e) { res.error = String(e && e.message ? e.message : e); resolve(res); return; }
+      ws.onopen = function () {
+        res.ok = true;
+        res.openMs = now() - t0;
+        var i = 0;
+        timer = setInterval(function () {
+          if (i >= count) {
+            clearInterval(timer);
+            setTimeout(function () { try { ws.close(); } catch (e) {} }, 1200);
+            return;
+          }
+          try { ws.send('rt:' + i + ':' + now()); res.sent++; } catch (e) {}
+          i++;
+        }, gap);
+      };
+      ws.onmessage = function (ev) {
+        var d = String(ev.data);
+        if (d.indexOf('rt:') === 0) {
+          var p = d.split(':');
+          var t = parseFloat(p[2]);
+          if (!isNaN(t)) res.rtts.push(now() - t);
+        }
+      };
+      ws.onerror = function () { if (!res.ok) res.error = 'could not connect'; };
+      ws.onclose = function (ev) { clearInterval(timer); res.code = ev.code; res.reason = ev.reason; resolve(res); };
+      setTimeout(function () { try { ws.close(); } catch (e) {} }, count * gap + 9000);
+    });
+  }
+  function wsSummary(r) {
+    if (!r.ok) return null;
+    var a = r.rtts;
+    var jit = 0;
+    for (var k = 1; k < a.length; k++) jit += Math.abs(a[k] - a[k - 1]);
+    jit = a.length > 1 ? jit / (a.length - 1) : 0;
+    return { open: r.openMs, min: a.length ? Math.min.apply(null, a) : null, median: median(a), max: a.length ? Math.max.apply(null, a) : null, jitter: jit, lost: r.sent - a.length, sent: r.sent };
+  }
+  function wsRows(title, s, r) {
+    if (!s) return row(title, esc(r.error || 'failed') + (r.code ? ' (close ' + r.code + (r.reason ? ': ' + esc(r.reason) : '') + ')' : ''), 'warn');
+    return row(title + ': connect', ms(s.open)) +
+      row(title + ': round trip, median', ms(s.median), s.median < 60 ? 'good' : (s.median > 120 ? 'warn' : '')) +
+      row(title + ': best / worst', ms(s.min) + ' / ' + ms(s.max)) +
+      row(title + ': jitter', ms(s.jitter), s.jitter > 25 ? 'warn' : '') +
+      row(title + ': lost messages', s.lost + ' of ' + s.sent, s.lost > 0 ? 'warn' : '');
+  }
+  async function doWs() {
+    var base = (location.protocol === 'https:' ? 'wss://' : 'ws://') + location.host;
+    status('WebSocket (Worker echo)...');
+    var a = await wsEcho(base + '/__relay_speed/ws', 25, 100);
+    bar(0.88);
+    var sa = wsSummary(a);
+    var html = '<table>' + wsRows('Browser <-> Worker', sa, a);
+    var custom = $('wsCustom').value.trim();
+    var sb = null, b = null;
+    if (custom) {
+      status('WebSocket (through the bridge)...');
+      b = await wsEcho(base + '/' + custom, 25, 100);
+      sb = wsSummary(b);
+      html += wsRows('Through the bridge to ' + esc(custom), sb, b);
+    }
+    $('rWs').innerHTML = html + '</table><p class="sub">A game sends many small messages and waits for the answer; the round-trip time is its lag, and jitter is how much that lag changes.</p>';
+    show('sWs');
+    R.ws = sa;
+    R.wsBridge = sb;
+    note('WebSocket (Worker echo): ' + (sa ? 'median ' + ms(sa.median) + ', best ' + ms(sa.min) + ', worst ' + ms(sa.max) + ', jitter ' + ms(sa.jitter) + ', lost ' + sa.lost + '/' + sa.sent : 'failed: ' + (a.error || a.code)));
+    if (custom) note('WebSocket (bridge to ' + custom + '): ' + (sb ? 'median ' + ms(sb.median) + ', best ' + ms(sb.min) + ', worst ' + ms(sb.max) + ', jitter ' + ms(sb.jitter) + ', lost ' + sb.lost + '/' + sb.sent : 'failed: ' + (b.error || b.code) + (b.reason ? ' ' + b.reason : '')));
+  }
+
+  // ---- verdict ----------------------------------------------------------------
+  function verdict() {
+    var out = [];
+    var L = R.lat, X = R.xfer, S = R.sites || [];
+    if (L) {
+      var m = L.median;
+      out.push(m < 40 ? 'Your connection to Cloudflare is very fast (' + ms(m) + ').' : m < 100 ? 'Your connection to Cloudflare is good (' + ms(m) + ').' : m < 200 ? 'Your connection to Cloudflare is slow-ish (' + ms(m) + '); every request pays this.' : 'Your connection to Cloudflare is slow (' + ms(m) + '): every request, and every game message, pays this. Check which Cloudflare location serves you and your own network first.');
+      if (L.jitter > 30) out.push('Latency varies a lot (jitter ' + ms(L.jitter) + '): games and video may stutter even if the average is fine.');
+      if (L.info && L.info.http && L.info.http.indexOf('HTTP/1') === 0) out.push('The connection to the relay is ' + L.info.http + ', not HTTP/2 or HTTP/3: many requests in parallel will be slower.');
+    }
+    if (X) {
+      var d = X.best != null ? X.best : 0;
+      out.push(d > 100 ? 'Download through the relay is fast (' + mbps(d) + ').' : d > 25 ? 'Download through the relay is fine for video and large files (' + mbps(d) + ').' : d > 5 ? 'Download through the relay is modest (' + mbps(d) + '): large files and video will be slow.' : 'Download through the relay is slow (' + mbps(d) + ').');
+      if (X.par.mbps != null && X.down.mbps != null && X.par.mbps < X.down.mbps * 0.8) out.push('Six connections at once were not faster than one: the limit is your connection or the relay, not the number of requests.');
+      if (X.up.mbps != null && X.up.mbps < d * 0.05) out.push('Upload is much slower than download (' + mbps(X.up.mbps) + '): uploads and posting large forms will feel slow.');
+    }
+    if (R.proxy && R.proxy.many && R.proxy.many.sustained != null) {
+      var pd = R.proxy.direct && R.proxy.direct.sustained != null ? R.proxy.direct.sustained : null;
+      out.push('Through the whole proxy path (site to Worker to you) a real file came down at ' + both(R.proxy.many.sustained) + ' with four connections' + (R.proxy.one && R.proxy.one.sustained != null ? ' and ' + both(R.proxy.one.sustained) + ' with one' : '') + '.');
+      if (pd != null) out.push(R.proxy.many.sustained >= pd * 0.85 ? 'The relay delivers close to your direct line speed (' + both(pd) + '): your connection is the limit, not the relay.' : 'Your direct line does ' + both(pd) + ' but the relay delivers ' + both(R.proxy.many.sustained) + ': the relay (the Worker, Cloudflare to the site, or the route between them) is the bottleneck for big downloads.');
+    }
+    if (S.length) {
+      var slowW = S.filter(function (s) { return s.worker != null && s.worker > 400; });
+      var overs = S.filter(function (s) { return s.overhead != null; }).map(function (s) { return s.overhead; });
+      var mo = median(overs);
+      if (mo != null) out.push(mo < 0 ? 'Going through the relay was not slower than going direct (about ' + Math.round(-mo) + ' ms faster): Cloudflare has a shorter path to these sites than your connection does.' : mo < 100 ? 'The relay adds little over going direct (about ' + Math.round(mo) + ' ms per request).' : mo < 300 ? 'The relay adds about ' + Math.round(mo) + ' ms to a request compared with going direct.' : 'The relay adds about ' + Math.round(mo) + ' ms to a request: noticeable on pages with many requests.');
+      if (slowW.length && L && L.median < 100) out.push('The slow part is Cloudflare to the site (' + slowW.map(function (s) { return s.url + ' ' + ms(s.worker); }).join(', ') + '), not your connection. Smart Placement (README, Speed) runs the Worker near the sites it talks to and may help; measure again after trying it.');
+    }
+    if (R.ws) {
+      var w = R.ws.median;
+      out.push(w < 50 ? 'WebSocket round trip to the Worker is ' + ms(w) + ': fine for fast multiplayer games.' : w < 100 ? 'WebSocket round trip to the Worker is ' + ms(w) + ': fine for most games, noticeable in fast ones.' : 'WebSocket round trip to the Worker is ' + ms(w) + ': fast games will feel laggy.');
+      if (R.ws.lost > 0) out.push(R.ws.lost + ' of ' + R.ws.sent + ' WebSocket messages never came back: the connection drops packets.');
+    }
+    if (R.wsBridge && R.ws) {
+      var extra = R.wsBridge.median - R.ws.median;
+      out.push('Through the bridge to the echo server a message takes ' + ms(R.wsBridge.median) + ', ' + ms(Math.max(0, extra)) + ' more than to the Worker alone: that is the Worker to server leg and the server itself.');
+    }
+    if (!out.length) out.push('Run at least one test group to get a summary.');
+    $('rVerdict').innerHTML = out.map(function (l) { return '<li>' + esc(l) + '</li>'; }).join('');
+    show('sVerdict');
+    for (var i = 0; i < out.length; i++) report.push('=> ' + out[i]);
+  }
+
+  // ---- control ----------------------------------------------------------------
+  function buttons() {
+    $('runBtn').disabled = running;
+    $('stopBtn').disabled = !running;
+    $('copyBtn').disabled = running || !report.length;
+  }
+  async function runAll() {
+    if (running) return;
+    running = true;
+    ctl = new AbortController();
+    report = [];
+    R = {};
+    ['sLat', 'sXfer', 'sProxy', 'sSites', 'sWs', 'sVerdict'].forEach(function (id) { $(id).hidden = true; });
+    bar(0);
+    buttons();
+    report.push('Relay speed test, ' + new Date().toISOString() + ', ' + location.host);
+    try {
+      if ($('gLat').checked) await doLatency();
+      if ($('gXfer').checked) await doTransfer();
+      if ($('gProxy').checked) await doProxied();
+      if ($('gSites').checked) await doSites();
+      if ($('gWs').checked) await doWs();
+      bar(1);
+      verdict();
+      status('Done.');
+    } catch (e) {
+      status(e && e.name === 'AbortError' ? 'Stopped.' : 'Stopped: ' + (e && e.message ? e.message : e));
+      if (Object.keys(R).length) verdict();
+    }
+    running = false;
+    buttons();
+  }
+  $('runBtn').addEventListener('click', runAll);
+  $('stopBtn').addEventListener('click', function () { if (ctl) ctl.abort(); });
+  $('copyBtn').addEventListener('click', function () {
+    var text = report.join('\\n');
+    var b = $('copyBtn');
+    function done(ok) { b.textContent = ok ? 'Copied!' : 'Copy failed'; setTimeout(function () { b.textContent = 'Copy results'; }, 1500); }
+    if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(function () { done(true); }, function () { done(false); });
+    else done(false);
+  });
+  buttons();
+})();
+</script>
+</body>
+</html>`;
+}
+
+// ---- Hardening helpers --------------------------------------------------------
+async function sha256Bytes(text) {
+  return new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(String(text))));
+}
+
+// Constant-time string comparison (both sides are hashed first, so length does
+// not leak either).
+async function safeEqualStrings(a, b) {
+  const [x, y] = await Promise.all([sha256Bytes(a), sha256Bytes(b)]);
+  let diff = 0;
+  for (let i = 0; i < x.length; i++) diff |= x[i] ^ y[i];
+  return diff === 0;
+}
+
+// Failed-login limiter: 8 wrong passwords from one address within 15 minutes
+// lock that address out for 15 minutes. Per Worker instance, so it is a speed
+// bump against guessing, not a global counter.
+const LOGIN_FAILS = new Map();
+const LOGIN_MAX_FAILS = 8;
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+function loginLocked(ip) {
+  const r = LOGIN_FAILS.get(ip);
+  return !!(r && r.until && r.until > Date.now());
+}
+function loginFail(ip) {
+  const now = Date.now();
+  let r = LOGIN_FAILS.get(ip);
+  if (!r || now - r.first > LOGIN_WINDOW_MS) r = { n: 0, first: now, until: 0 };
+  r.n += 1;
+  if (r.n >= LOGIN_MAX_FAILS) r.until = now + LOGIN_WINDOW_MS;
+  if (LOGIN_FAILS.size >= 500) LOGIN_FAILS.delete(LOGIN_FAILS.keys().next().value);
+  LOGIN_FAILS.set(ip, r);
+}
+function loginClear(ip) {
+  LOGIN_FAILS.delete(ip);
+}
+
+// A POST to one of the relay's own routes must come from the relay's own
+// origin. Browsers send Sec-Fetch-Site / Origin on form posts; a request that
+// declares itself cross-site (a page on another site posting to the relay) is
+// refused. (Proxied pages share the relay's origin, so this cannot stop them.)
+function isCrossSitePost(request, proxyOrigin) {
+  const sfs = request.headers.get('Sec-Fetch-Site');
+  if (sfs && sfs !== 'same-origin' && sfs !== 'none') return true;
+  const origin = request.headers.get('Origin');
+  if (origin && origin !== proxyOrigin) return true;
+  return false;
+}
+
+function forbiddenPage() {
+  return new Response('Cross-site request refused.', {
+    status: 403,
+    headers: Object.assign({ 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' }, OWN_PAGE_HEADERS)
+  });
+}
+
+// Addresses the relay never connects to: loopback, private, link-local (cloud
+// metadata lives there), carrier-grade NAT, multicast and reserved IPv4 ranges,
+// the IPv6 equivalents, and local-only names. A Worker cannot reach most of
+// these anyway; refusing them keeps the relay from being pointed at them.
+function isBlockedTarget(hostname) {
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!h) return true;
+  if (h === 'localhost' || /\.(localhost|local|internal|localdomain|lan|home\.arpa)$/.test(h)) return true;
+  if (TARGET_DENY_HOSTS.test(h)) return true;
+  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
+    const parts = h.split('.').map(Number);
+    const a = parts[0];
+    const b = parts[1];
+    if (a === 0 || a === 10 || a === 127 || a >= 224) return true;
+    if (a === 100 && b >= 64 && b <= 127) return true;
+    if (a === 169 && b === 254) return true;
+    if (a === 172 && b >= 16 && b <= 31) return true;
+    if (a === 192 && (b === 168 || (b === 0 && parts[2] === 0))) return true;
+  }
+  if (h.indexOf(':') !== -1) {
+    if (h === '::1' || h === '::' || /^f[cd][0-9a-f]{2}:/.test(h) || /^fe[89ab][0-9a-f]:/.test(h) || /^::ffff:/.test(h)) return true;
+  }
+  return false;
+}
+
+// Privacy and sign-in switches (Settings -> Privacy and sign-ins), kept in ONE
+// cookie as flags joined by "-": rtc (WebRTC protection), keep (keep sign-ins),
+// iso (isolate site storage).
+const PRIV_FLAGS = ['rtc', 'keep', 'iso', 'ads'];
+function getPrivFlags(request) {
+  const out = { rtc: false, keep: false, iso: false, ads: false };
+  try {
+    const raw = relayGetCookie(request, PRIV_COOKIE) || '';
+    for (const f of raw.split('-')) {
+      if (PRIV_FLAGS.indexOf(f) !== -1) out[f] = true;
+    }
+  } catch {
+    // none set
+  }
+  return out;
+}
+
+function privCookieHeader(flags) {
+  const on = PRIV_FLAGS.filter((f) => flags && flags[f]);
+  if (!on.length) return PRIV_COOKIE + '=; Path=/; Max-Age=0; Secure; SameSite=Lax; HttpOnly';
+  return PRIV_COOKIE + '=' + on.join('-') + '; Path=/; Max-Age=31536000; Secure; SameSite=Lax; HttpOnly';
+}
+
+// ---- Sign-in flows (OAuth / OpenID / SAML) ------------------------------------
+// A single-page app builds redirect_uri from location.origin, which under the relay
+// is the RELAY's. The query of a request is already repaired (stripProxyFromQuery),
+// but the same value is sent again in a POST body when the code is exchanged
+// (PKCE flows from MSAL, Auth0, Okta...), and the provider compares the two: a
+// body that still names the relay fails with invalid_grant / redirect_uri_mismatch.
+// Bodies of sign-in-looking POSTs (form-encoded, JSON or text, 64 KB or less, with a
+// known length) get the relay's origin replaced by the real page's, in the plain,
+// percent-encoded and JSON-escaped forms; a relay-wrapped URL
+// ("<relay>/https://real/x") is unwrapped first.
+const AUTH_PATH_HINT = /(^|\/)(oauth2?|token|authorize|auth|connect|openid|saml2?|sso|signin|sign-in|login|logon|session|sessions|idp|adfs|b2c_[\w-]+)(\/|\.|\?|$)|\/\.well-known\//i;
+
+function replaceRelayOrigin(text, relayOrigin, realOrigin) {
+  const lower = (v) => v.replace(/%[0-9A-F]{2}/g, (m) => m.toLowerCase());
+  const esc = (v) => v.replace(/\//g, '\\/');
+  const enc = (v) => encodeURIComponent(v);
+  let out = String(text);
+  // unwrap first: "<relay>/https://real/x" -> "https://real/x"
+  for (const [a, b] of [
+    [relayOrigin + '/http', 'http'],
+    [esc(relayOrigin) + '\\/http', 'http'],
+    [enc(relayOrigin + '/http'), 'http'],
+    [lower(enc(relayOrigin + '/http')), 'http']
+  ]) out = out.split(a).join(b);
+  // then swap the bare origin
+  for (const [a, b] of [
+    [relayOrigin, realOrigin],
+    [esc(relayOrigin), esc(realOrigin)],
+    [enc(relayOrigin), enc(realOrigin)],
+    [lower(enc(relayOrigin)), lower(enc(realOrigin))]
+  ]) out = out.split(a).join(b);
+  return out;
+}
+
+// Returns the new body text, or null when the request is not rewritten (the
+// original body stream is then still untouched and is forwarded as it is).
+async function maybeRewriteAuthBody(request, target, proxyOrigin, pageCtx) {
+  try {
+    const ct = (request.headers.get('Content-Type') || '').toLowerCase();
+    if (!/application\/x-www-form-urlencoded|application\/json|text\/plain/.test(ct)) return null;
+    if (!AUTH_PATH_HINT.test(target.pathname)) return null;
+    const declared = parseInt(request.headers.get('Content-Length') || '', 10);
+    if (!(declared > 0 && declared <= 65536)) return null;
+  } catch {
+    return null;
+  }
+  const text = await request.text();
+  if (text.indexOf(new URL(proxyOrigin).host) === -1 && text.indexOf(encodeURIComponent(new URL(proxyOrigin).host)) === -1) return text;
+  return replaceRelayOrigin(text, proxyOrigin, pageCtx.origin || target.origin);
+}
+
+// ---- Cookie import --------------------------------------------------------------
+// Some sign-ins cannot be completed through the relay at all: the provider judges
+// the browser and the network (Google, Microsoft, Facebook, Amazon, Cloudflare
+// challenges). What works is signing in on the real site in the visitor's own
+// browser and handing the resulting cookies to the relay's jar. Accepted: a JSON
+// array (what cookie-export extensions write, HttpOnly cookies included), a
+// Netscape cookies.txt, or a Cookie header copied from DevTools (with the host).
+function importHost(h) {
+  const v = String(h || '').trim().toLowerCase().replace(/^\./, '').replace(/\.$/, '');
+  if (!v || v.length > 253 || !/^[a-z0-9]([a-z0-9.-]*[a-z0-9])?$/.test(v) || v.indexOf('.') === -1) return null;
+  if (isBlockedTarget(v)) return null;
+  return v;
+}
+
+function parseCookieImport(text, hostHint) {
+  const out = [];
+  const t = String(text || '').trim().slice(0, 200000);
+  if (!t) return out;
+  const now = Date.now();
+  const add = (c) => {
+    if (out.length >= 300) return;
+    const name = String(c.name || '');
+    const value = String(c.value == null ? '' : c.value);
+    if (!name || name.length > 256 || /[\s;=,"\\\x00-\x1f]/.test(name)) return;
+    if (value.length > 4000 || /[;\r\n\x00]/.test(value)) return;
+    const dom = String(c.domain || '').trim().toLowerCase();
+    const host = importHost(dom || hostHint);
+    if (!host) return;
+    let line = name + '=' + value + '; Path=' + (String(c.path || '/').charAt(0) === '/' ? String(c.path || '/') : '/');
+    const domainWide = dom ? (dom.charAt(0) === '.' || c.hostOnly === false) : String(hostHint || '').trim().charAt(0) === '.';
+    if (domainWide) line += '; Domain=' + host;
+    if (c.secure) line += '; Secure';
+    if (c.httpOnly) line += '; HttpOnly';
+    const ss = String(c.sameSite || '').toLowerCase();
+    if (ss === 'no_restriction' || ss === 'none') line += '; SameSite=None';
+    else if (ss === 'strict') line += '; SameSite=Strict';
+    else if (ss === 'lax') line += '; SameSite=Lax';
+    let exp = c.exp;
+    if (typeof exp === 'string') exp = /^\d+(\.\d+)?$/.test(exp) ? Number(exp) : Date.parse(exp) / 1000;
+    exp = Number(exp) || 0;
+    if (exp > 1e12) exp = exp / 1000;            // milliseconds
+    if (exp > 0) {
+      if (exp * 1000 <= now) return;             // already expired
+      line += '; Expires=' + new Date(exp * 1000).toUTCString();
+    }
+    out.push({ host, line });
+  };
+  if (t.charAt(0) === '[' || t.charAt(0) === '{') {
+    let arr = null;
+    try {
+      arr = JSON.parse(t);
+    } catch {
+      arr = null;
+    }
+    if (arr && !Array.isArray(arr) && Array.isArray(arr.cookies)) arr = arr.cookies;
+    if (Array.isArray(arr)) {
+      for (const o of arr) {
+        if (!o || typeof o.name !== 'string') continue;
+        add({
+          name: o.name, value: o.value, domain: o.domain || o.host || '', path: o.path, secure: !!o.secure,
+          httpOnly: !!(o.httpOnly || o.httponly), exp: o.expirationDate || o.expires || o.expiry || 0,
+          sameSite: o.sameSite || o.samesite, hostOnly: o.hostOnly
+        });
+      }
+      return out;
+    }
+  }
+  if (t.indexOf('\t') !== -1) {
+    for (const rawLine of t.split(/\r?\n/)) {
+      let line = rawLine;
+      let httpOnly = false;
+      if (line.startsWith('#HttpOnly_')) {
+        httpOnly = true;
+        line = line.slice('#HttpOnly_'.length);
+      } else if (!line || line.charAt(0) === '#') {
+        continue;
+      }
+      const f = line.split('\t');
+      if (f.length < 7) continue;
+      add({
+        domain: f[0], hostOnly: String(f[1]).toUpperCase() === 'FALSE' && f[0].charAt(0) !== '.', path: f[2],
+        secure: String(f[3]).toUpperCase() === 'TRUE', exp: f[4], name: f[5], value: f.slice(6).join('\t'), httpOnly
+      });
+    }
+    return out;
+  }
+  const header = t.replace(/^cookie:\s*/i, '');
+  for (const pair of header.split(/;\s*/)) {
+    const i = pair.indexOf('=');
+    if (i <= 0) continue;
+    add({ name: pair.slice(0, i).trim(), value: pair.slice(i + 1).trim(), domain: '', path: '/', secure: true });
+  }
+  return out;
+}
+
+function importCookies(request, text, hostHint) {
+  const items = parseCookieImport(text, hostHint);
+  const jar = loadJar(request);
+  let n = 0;
+  for (const it of items) {
+    const before = jar.ops.length;
+    storeSetCookies(jar, new URL('https://' + it.host + '/'), [it.line], 30 * 24 * 3600 * 1000);
+    if (jar.ops.length > before) n++;
+  }
+  return { n, headers: jarSetCookieHeaders(jar) };
+}
+
 // ---- Per-site browsing mode ---------------------------------------------------
 // Every site opens in original mode. A site the visitor switched to real-path
 // mode is listed (bare host, no "www.") in the MODE_COOKIE cookie, separated by
@@ -1601,6 +2864,55 @@ function modeCookieHeader(list) {
   return MODE_COOKIE + '=' + encodeURIComponent(list.join('|')) + '; Path=/; Max-Age=31536000; Secure; SameSite=Lax; HttpOnly';
 }
 
+// ---- Game frame origin --------------------------------------------------------
+// A game that reads the TOP window's address (window.top.location.hostname) to
+// check it is embedded by its portal ("this version can be played exclusively on
+// CrazyGames.com") cannot be satisfied while portal and game share one origin:
+// under the relay both are the relay's, so the read succeeds and shows the
+// relay's host. The one thing that changes it is making the two cross-origin,
+// as on the real site, where the same read throws and the game falls back to its
+// referrer / "am I in an iframe" checks (which document.referrer's real-URL
+// getter and the iframe itself satisfy). So when a second hostname is set, the
+// document of a game frame (GAME_FRAME_HOSTS) is loaded from it: the iframe
+// request is redirected there. The hostname must share the relay's registrable
+// domain (same site), so the Lax login cookie and the page's own cookies are
+// still sent to it, and it must be a custom domain added to this same Worker.
+function normalizeFrameOrigin(input, proxyOrigin) {
+  let s = String(input || '').trim();
+  if (!s) return null;
+  if (!/^[a-z][a-z0-9+.-]*:\/\//i.test(s)) s = 'https://' + s;
+  let u;
+  try {
+    u = new URL(s);
+  } catch {
+    return null;
+  }
+  if (u.protocol !== 'https:') return null;
+  let relayHost;
+  try {
+    relayHost = new URL(proxyOrigin).hostname.toLowerCase();
+  } catch {
+    return null;
+  }
+  const host = u.hostname.toLowerCase();
+  if (host === relayHost || siteOf(host) !== siteOf(relayHost)) return null;
+  return 'https://' + host + (u.port ? ':' + u.port : '');
+}
+
+function getFrameOrigin(request, proxyOrigin) {
+  try {
+    const raw = relayGetCookie(request, FRAME_COOKIE);
+    return raw ? normalizeFrameOrigin(raw, proxyOrigin) : null;
+  } catch {
+    return null;
+  }
+}
+
+function frameCookieHeader(origin) {
+  if (!origin) return FRAME_COOKIE + '=; Path=/; Max-Age=0; Secure; SameSite=Lax; HttpOnly';
+  return FRAME_COOKIE + '=' + encodeURIComponent(origin) + '; Path=/; Max-Age=31536000; Secure; SameSite=Lax; HttpOnly';
+}
+
 // ---- Settings page ------------------------------------------------------------
 // o: { hasPassword, debugOn, realHosts, prefill, note, jar }
 function settingsPage(o) {
@@ -1611,9 +2923,22 @@ function settingsPage(o) {
     invalid: 'That does not look like a site address (try poki.com).',
     'debug-on': 'Debug bar is on for 24 hours.',
     'debug-off': 'Debug bar is off.',
-    cookies: 'Cookies cleared.'
+    cookies: 'Cookies cleared.',
+    'rtc-on': 'WebRTC protection is on. Reload the pages you have open.',
+    'rtc-off': 'WebRTC protection is off. Reload the pages you have open.',
+    'keep-on': 'Sign-ins are kept for 30 days. Sign in again on the sites you use.',
+    'keep-off': 'Sign-ins end when the browser closes again, for cookies set from now on.',
+    'iso-on': 'Site storage is isolated. Reload the pages you have open.',
+    'iso-off': 'Site storage is shared again. Reload the pages you have open.',
+    'import-none': 'No cookies were imported. Check the format and, for a pasted Cookie header, the host.',
+    'ads-on': 'Ads are allowed on game sites. Reload the game.',
+    'ads-off': 'Ads are blocked on game sites again. Reload the game.',
+    'frame-set': 'Saved. Game frames now load from that hostname.',
+    'frame-cleared': 'Saved. Game frames load from this hostname again.',
+    'frame-invalid': 'That hostname does not work: it must be https and a different hostname under the same domain as this relay (for example play.' + (o.proxyHost || '').split('.').slice(-2).join('.') + ').'
   };
-  const noteText = Object.prototype.hasOwnProperty.call(NOTES, o.note) ? NOTES[o.note] : '';
+  const impMatch = /^imported-(\d{1,3})$/.exec(String(o.note || ''));
+  const noteText = impMatch ? 'Imported ' + impMatch[1] + ' cookie' + (impMatch[1] === '1' ? '' : 's') + '. Open the site through the relay.' : (Object.prototype.hasOwnProperty.call(NOTES, o.note) ? NOTES[o.note] : '');
   const real = o.realHosts || [];
 
   const form = (action, fields, label, cls) =>
@@ -1654,10 +2979,44 @@ function settingsPage(o) {
       '</section>';
   }
 
+  const priv = o.priv || {};
+  const privRow = (flag, title, text) =>
+    '<div class="row"><div><b>' + e(title) + '</b><div class="sub">' + e(text) + '</div></div>' +
+    form(flag + (priv[flag] ? '_off' : '_on'), {}, priv[flag] ? 'Turn off' : 'Turn on') + '</div>';
+  const privacySection = '<section><h2>Privacy and sign-ins</h2>' +
+    '<p>Four switches, each remembered in this browser and off by default. They apply to pages opened on this hostname.</p>' +
+    privRow('rtc', 'WebRTC protection', 'Forces WebRTC connections through a relay server, so a page cannot learn your real address through them. Calls and peer-to-peer games that bring no relay server may stop working.') +
+    privRow('keep', 'Keep sign-ins', 'A site\'s session cookies (the ones with no expiry, which normally end when the browser closes) are kept for 30 days, so you stay signed in after a restart.') +
+    privRow('iso', 'Isolate site storage', 'Gives each site its own localStorage, sessionStorage, IndexedDB and cache storage, so two sites that use the same key cannot read or overwrite each other. What a site saved before this was on stays out of its reach, so it may look signed out or lose saved state once.') +
+    privRow('ads', 'Allow ads on game sites', 'Game sites normally have their ad and tracking requests refused, so games start at once instead of waiting for ad auctions that time out through the relay. Turn this on if a game needs its ads to load.') +
+    '</section>';
+
+  const frameSection = '<section><h2>Game frames</h2>' +
+    '<p>Some games refuse to run unless a portal embeds them (“can be played exclusively on CrazyGames.com”): they read the address of the top window, and under the relay the portal and the game share one origin, so that check fails. Give the relay a second hostname under the same domain — add it as a <b>custom domain</b> of this Worker in the Cloudflare dashboard — and game frames are loaded from it, which makes the portal and the game different origins, as on the real site.</p>' +
+    '<p class="state">Status: ' + (o.frameOrigin ? 'game frames load from ' + e(o.frameOrigin) : 'off') + '</p>' +
+    '<form method="POST" action="' + SETTINGS_PATH + '"><input type="hidden" name="action" value="frame_set">' +
+    '<div class="field"><input name="origin" value="' + e(o.frameOrigin || '') + '" placeholder="play.' + e((o.proxyHost || '').split('.').slice(-2).join('.')) + '" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="url"><button type="submit">Save</button></div></form>' +
+    (o.frameOrigin ? '<div class="actions">' + form('frame_clear', {}, 'Turn off') + '</div>' : '') +
+    '<p class="sub" style="margin-top:12px">If a password is set, the game frame asks for it once on that hostname. Sites that read the real hostname of the game itself are still out of reach.</p></section>';
+
+  const importSection = COOKIE_JAR
+    ? '<section><h2>Import cookies</h2>' +
+      '<p>Some sign-ins cannot be completed through the relay: the provider judges your browser and network (Google, Microsoft, Facebook, Amazon, Cloudflare checks). Sign in on the real site in your normal browser instead, then paste the cookies here and the relay will use them. Accepted: a JSON export from a cookie-export extension (it includes HttpOnly cookies), a Netscape cookies.txt, or a <b>Cookie</b> header copied from DevTools → Network (then fill in the host).</p>' +
+      '<p class="sub">These cookies are as good as your password for that site: use this on your own relay, over HTTPS, and clear them when done. They are stored in this browser with the rest of the cookie jar.</p>' +
+      '<form method="POST" action="' + SETTINGS_PATH + '"><input type="hidden" name="action" value="cookies_import">' +
+      '<div class="field"><input name="host" placeholder="host, only for a pasted Cookie header (example.com, or .example.com for the whole domain)" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="url"></div>' +
+      '<div class="field"><textarea name="data" rows="6" placeholder="paste cookies here" spellcheck="false" autocomplete="off" autocapitalize="none" autocorrect="off" style="flex:1;min-width:0;border:1px solid var(--border);background:var(--surface);color:var(--text);border-radius:4px;padding:10px 12px;font-size:13px;font-family:ui-monospace,monospace"></textarea></div>' +
+      '<div class="actions"><button type="submit">Import</button></div></form></section>'
+    : '';
+
+  const speedSection = '<section><h2>Speed test</h2>' +
+    '<p>Measures the relay hop by hop: your connection to Cloudflare, the Worker\'s download and upload speed, Cloudflare to the sites you use, and a WebSocket round trip (what multiplayer games feel). Use it to see where time goes before changing anything.</p>' +
+    '<div class="actions"><a class="btn" href="' + SPEED_PATH + '">Open speed test</a></div></section>';
+
   const ipSection = IP_WIDGET
     ? '<section><h2>Your IP</h2><p>Your address as Cloudflare sees it, and the address sites see when the relay fetches for you. Nothing is looked up until you press the button.</p>' +
       '<div class="actions"><button type="button" id="ipBtn">Check my IP</button></div>' +
-      '<div class="ipbox" id="ipbox" hidden><div class="row2"><span class="lbl">you</span><span id="ipYou"></span></div>' +
+      '<div class="ipbox" id="ipbox" hidden><div class="row2"><span class="lbl">you</span><span id="ipYou"></span><button type="button" id="ipHide" title="Hide this">hide</button></div>' +
       '<div class="row2"><span class="lbl">sites see</span><span id="ipRelay"></span></div><div class="sub" id="ipVia"></div></div></section>'
     : '';
 
@@ -1689,7 +3048,11 @@ function settingsPage(o) {
   p { font-size:14px; line-height:1.5; color:var(--text-dim); margin:0 0 14px; }
   .sub { font-size:12px; color:var(--text-dim); margin-top:2px; }
   .msg { border:1px solid var(--accent); border-radius:4px; padding:10px 12px; font-size:14px; margin:0 0 18px; background:var(--surface); }
-  .row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 0; border-bottom:1px solid var(--border); word-break:break-all; }
+  .row { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:10px 0; border-bottom:1px solid var(--border); }
+  .row > div { flex:1 1 0; min-width:0; overflow-wrap:anywhere; }
+  .row > form { flex:0 0 auto; }
+  .row button { white-space:nowrap; }
+  @media (max-width:480px) { .row { flex-wrap:wrap; } .row > div { flex:1 1 100%; } }
   .row b { font-weight:500; font-size:14px; }
   .focus { border:1px solid var(--accent); border-radius:4px; padding:2px 12px; margin:0 0 16px; background:var(--surface); }
   .focus .row { border-bottom:0; }
@@ -1703,7 +3066,9 @@ function settingsPage(o) {
   .field { display:flex; gap:8px; margin-top:12px; }
   .field input { flex:1; min-width:0; border:1px solid var(--border); background:var(--surface); color:var(--text); border-radius:4px; padding:10px 12px; font-size:16px; font-family:ui-monospace,monospace; }
   .ipbox { margin-top:12px; border:1px solid var(--border); border-radius:4px; background:var(--surface); padding:8px 12px; font-family:ui-monospace,monospace; font-size:12px; }
-  .row2 { display:flex; gap:12px; padding:4px 0; word-break:break-all; }
+  .row2 { display:flex; gap:12px; padding:4px 0; }
+  .row2 > span:not(.lbl) { flex:1; min-width:0; overflow-wrap:anywhere; }
+  .row2 > button { flex:0 0 auto; align-self:flex-start; padding:3px 9px; font-size:11px; }
   .lbl { flex:0 0 78px; color:var(--text-dim); text-transform:uppercase; font-size:11px; letter-spacing:.08em; }
   .state { font-family:ui-monospace,monospace; font-size:12px; }
 </style>
@@ -1742,8 +3107,12 @@ function settingsPage(o) {
       <div class="actions">${o.debugOn ? form('debug_off', {}, 'Turn off') : form('debug_on', {}, 'Turn on')}</div>
     </section>
 
+    ${privacySection}
+    ${frameSection}
+    ${speedSection}
     ${ipSection}
     ${cookieSection}
+    ${importSection}
     ${sessionSection}
   </div>
 
@@ -1768,9 +3137,18 @@ function settingsPage(o) {
   bd.addEventListener('click', function() { setTheme('dark'); });
   mark();
 
+  var ipSeq = 0;
+  var ipHide = document.getElementById('ipHide');
+  if (ipHide) {
+    ipHide.addEventListener('click', function() {
+      ipSeq++;
+      document.getElementById('ipbox').hidden = true;
+    });
+  }
   var ipBtn = document.getElementById('ipBtn');
   if (ipBtn) {
     ipBtn.addEventListener('click', function() {
+      var my = ++ipSeq;
       var box = document.getElementById('ipbox');
       var you = document.getElementById('ipYou');
       var rel = document.getElementById('ipRelay');
@@ -1782,6 +3160,7 @@ function settingsPage(o) {
       fetch('/__relay_ip', { cache: 'no-store', credentials: 'same-origin' }).then(function(r) {
         return r.json();
       }).then(function(d) {
+        if (my !== ipSeq) return;
         var y = d.you || {};
         var bits = [y.ip || 'unknown'];
         if (y.country) bits.push(y.country);
@@ -1790,6 +3169,7 @@ function settingsPage(o) {
         rel.textContent = d.relay ? d.relay.ip : 'unavailable';
         via.textContent = d.colo ? 'via Cloudflare ' + d.colo : '';
       }).catch(function() {
+        if (my !== ipSeq) return;
         you.textContent = 'unavailable';
         rel.textContent = 'unavailable';
       });
@@ -1847,26 +3227,46 @@ async function relayHashPassword(pwd) {
   return hash;
 }
 
+// Cookies are parsed once per request into a Map (a WeakMap keyed by the Request),
+// instead of building a RegExp for every lookup; a value with a malformed
+// percent-escape is returned as it is instead of throwing.
+const COOKIE_MAP_CACHE = new WeakMap();
 function relayGetCookie(request, name) {
   const header = request.headers.get('Cookie');
   if (!header) return null;
-  const match = header.match(new RegExp('(?:^|;\\s*)' + name + '=([^;]*)'));
-  return match ? decodeURIComponent(match[1]) : null;
+  let map = COOKIE_MAP_CACHE.get(request);
+  if (!map) {
+    map = new Map();
+    for (const part of header.split(';')) {
+      const i = part.indexOf('=');
+      if (i <= 0) continue;
+      const k = part.slice(0, i).trim();
+      if (!map.has(k)) map.set(k, part.slice(i + 1).trim());
+    }
+    COOKIE_MAP_CACHE.set(request, map);
+  }
+  const v = map.get(name);
+  if (v === undefined) return null;
+  try {
+    return decodeURIComponent(v);
+  } catch {
+    return v;
+  }
 }
 
 async function relayIsAuthed(request, env) {
   if (!env || !env.PASSWORD) return true;
   const cookieVal = relayGetCookie(request, AUTH_COOKIE);
   if (!cookieVal) return false;
-  return cookieVal === (await relayHashPassword(env.PASSWORD));
+  return safeEqualStrings(cookieVal, await relayHashPassword(env.PASSWORD));
 }
 
 // Deliberately lean, not sharing HOME_HTML/errorPage's full CSS — a login
 // form doesn't need their trace diagram, theme-toggle JS, or font loading.
 // prefers-color-scheme covers dark mode without needing that JS at all.
-function authPage(redirectTo, wrongPassword) {
+function authPage(redirectTo, wrongPassword, locked) {
   const safeRedirect = escapeHtml(redirectTo || '/');
-  const msg = wrongPassword ? 'Incorrect password.' : 'This relay is password-protected.';
+  const msg = locked ? 'Too many attempts. Try again in a few minutes.' : (wrongPassword ? 'Incorrect password.' : 'This relay is password-protected.');
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -1896,7 +3296,7 @@ function authPage(redirectTo, wrongPassword) {
 <body>
   <form class="box" method="POST" action="${AUTH_PATH}">
     <h1>relay</h1>
-    <p class="${wrongPassword ? 'err' : ''}">${msg}</p>
+    <p class="${wrongPassword || locked ? 'err' : ''}">${msg}</p>
     <input type="hidden" name="redirect" value="${safeRedirect}">
     <div class="field">
       <input type="password" name="password" placeholder="Password" autofocus autocomplete="current-password" autocapitalize="none" enterkeyhint="go">
@@ -1930,8 +3330,43 @@ function wsSafeClose(sock, code, reason) {
 // Cloudflare Workers negotiate an OUTBOUND WebSocket via a plain http(s)
 // fetch() with an Upgrade header set — not a literal wss:// URL — and the
 // far end is then exposed as `response.webSocket`.
+// A handshake that cannot be completed is normally answered with an HTTP error,
+// which a page's WebSocket cannot read (it only sees close code 1006). In debug
+// mode the socket is instead accepted and closed at once with a code that names
+// the failure (4000 + the HTTP status: 4403 = refused, 4502 = unreachable) and a
+// short reason, so the page's panel and the game's own handler can see why.
+function wsHandshakeFailure(request, status, text) {
+  const debug = /(?:^|;\s*)__relay_debug=1/.test(request.headers.get('Cookie') || '');
+  if (debug) {
+    try {
+      const [client, server] = Object.values(new WebSocketPair());
+      server.accept();
+      server.close(4000 + (Number(status) % 1000 || 500), String(text || '').slice(0, 100));
+      return new Response(null, { status: 101, webSocket: client });
+    } catch {
+      // fall through to the plain answer
+    }
+  }
+  return new Response(text, { status: status || 502 });
+}
+
 async function handleWebSocketUpgrade(request, url, proxyOrigin) {
-  const targetUrl = url.pathname.slice(1) + url.search;
+  // The page's own origin travels in the query as __relay_po (the injected
+  // WebSocket patch adds it; a handshake carries no Referer, so there is no other
+  // way to know which page opened the socket). It is removed before forwarding.
+  let pageOrigin = null;
+  let search = url.search;
+  const poMatch = /[?&]__relay_po=([^&]*)/.exec(search);
+  if (poMatch) {
+    try {
+      const candidate = decodeURIComponent(poMatch[1]);
+      if (/^https?:\/\/[^\/\s]+$/i.test(candidate)) pageOrigin = new URL(candidate).origin;
+    } catch {
+      pageOrigin = null;
+    }
+    search = search.replace(/([?&])__relay_po=[^&]*(&|$)/, (m, a, b) => (b === '&' ? a : ''));
+  }
+  const targetUrl = url.pathname.slice(1) + search;
   if (!/^wss?:\/\//i.test(targetUrl)) {
     return new Response('Invalid WebSocket target', { status: 400 });
   }
@@ -1945,6 +3380,9 @@ async function handleWebSocketUpgrade(request, url, proxyOrigin) {
   if (parsedTarget.origin.replace(/^wss?/, 'https') === proxyOrigin || parsedTarget.host === url.host) {
     return new Response('Refusing to proxy the relay itself', { status: 400 });
   }
+  if (isBlockedTarget(parsedTarget.hostname)) {
+    return new Response('Address not allowed', { status: 403 });
+  }
 
   const httpEquivalent = parsedTarget.href.replace(/^ws/, 'http');
   const realOrigin = parsedTarget.origin.replace(/^ws/, 'http');
@@ -1952,9 +3390,10 @@ async function handleWebSocketUpgrade(request, url, proxyOrigin) {
   const upstreamHeaders = new Headers({
     'Upgrade': 'websocket',
     'Connection': 'Upgrade',
-    // Real target origin, not our proxy's — many WebSocket servers reject
-    // the handshake outright if Origin doesn't match their own site.
-    'Origin': realOrigin,
+    // The real PAGE's origin (hinted by the client), else the target's own — not
+    // our proxy's: many WebSocket servers reject the handshake outright if
+    // Origin doesn't match the site that is allowed to open the socket.
+    'Origin': pageOrigin || realOrigin,
     // Real browser UA, not a fixed spoofed one — see buildUpstreamHeaders.
     'User-Agent': request.headers.get('User-Agent') || FALLBACK_USER_AGENT
   });
@@ -1964,6 +3403,11 @@ async function handleWebSocketUpgrade(request, url, proxyOrigin) {
   // socket.protocol is empty and strict clients reject the connection.
   const requestedProtocol = request.headers.get('Sec-WebSocket-Protocol');
   if (requestedProtocol) upstreamHeaders.set('Sec-WebSocket-Protocol', requestedProtocol);
+  // A real browser handshake also carries these; some servers and WAFs look.
+  for (const h of ['Accept-Language', 'Cache-Control', 'Pragma']) {
+    const v = request.headers.get(h);
+    if (v) upstreamHeaders.set(h, v);
+  }
 
   // The visitor's cookies for the target, so socket handshakes that
   // authenticate by cookie work.
@@ -1983,14 +3427,14 @@ async function handleWebSocketUpgrade(request, url, proxyOrigin) {
     // lifetime — once upstream.webSocket exists below, it's independent of
     // this timeout) while still failing fast on an unreachable game server
     // rather than leaving the connecting UI hanging indefinitely.
-    upstream = await fetchUpstream(httpEquivalent, { headers: upstreamHeaders }, 10000);
+    upstream = await fetchUpstream(httpEquivalent, { headers: upstreamHeaders }, 10000, { retry5xx: true });
   } catch (err) {
-    return new Response('WebSocket upstream connection failed: ' + err.message, { status: 502 });
+    return wsHandshakeFailure(request, 502, 'upstream unreachable: ' + err.message);
   }
 
   const upstreamSocket = upstream.webSocket;
   if (!upstreamSocket) {
-    return new Response('Target did not upgrade to WebSocket', { status: 502 });
+    return wsHandshakeFailure(request, upstream.status >= 400 ? upstream.status : 502, 'target refused the socket (HTTP ' + upstream.status + ')');
   }
 
   let client, server;
@@ -2045,6 +3489,15 @@ async function handleRelayRequest(request, env, ctx) {
     const url = new URL(request.url);
     const proxyOrigin = url.origin;
 
+    // Liveness probe for uptime monitors: answered before the password gate and
+    // reveals nothing.
+    if (url.pathname === HEALTH_PATH && (request.method === 'GET' || request.method === 'HEAD')) {
+      return new Response(request.method === 'HEAD' ? null : '{"ok":true}', {
+        status: 200,
+        headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', 'X-Content-Type-Options': 'nosniff' }
+      });
+    }
+
     // Entirely a no-op when env.PASSWORD isn't set — see relayIsAuthed.
     if (env && env.PASSWORD) {
       // Pre-v0.10 URLs.
@@ -2065,6 +3518,7 @@ async function handleRelayRequest(request, env, ctx) {
 
       if (ownRoute && url.pathname === AUTH_PATH) {
         if (request.method === 'POST') {
+          if (isCrossSitePost(request, proxyOrigin)) return forbiddenPage();
           let form;
           try {
             form = await request.formData();
@@ -2074,7 +3528,12 @@ async function handleRelayRequest(request, env, ctx) {
           }
           const submitted = String(form.get('password') || '');
           const redirectTo = safeRedirectPath(String(form.get('redirect') || '/'));
-          if (submitted === env.PASSWORD) {
+          const loginIp = request.headers.get('CF-Connecting-IP') || 'unknown';
+          if (loginLocked(loginIp)) {
+            return Response.redirect(proxyOrigin + AUTH_PATH + '?redirect=' + encodeURIComponent(redirectTo) + '&error=2', 302);
+          }
+          if (await safeEqualStrings(submitted, env.PASSWORD)) {
+            loginClear(loginIp);
             const token = await relayHashPassword(env.PASSWORD);
             const headers = new Headers({ Location: proxyOrigin + redirectTo });
             headers.append(
@@ -2087,6 +3546,7 @@ async function handleRelayRequest(request, env, ctx) {
           // form inline on this POST response — otherwise refreshing after
           // a wrong password re-submits it, and the browser warns about
           // resending form data.
+          loginFail(loginIp);
           const back = AUTH_PATH + '?redirect=' + encodeURIComponent(redirectTo) + '&error=1';
           return Response.redirect(proxyOrigin + back, 302);
         }
@@ -2095,9 +3555,10 @@ async function handleRelayRequest(request, env, ctx) {
         // instead of whatever arbitrary destination was originally requested.
         const redirectTo = safeRedirectPath(url.searchParams.get('redirect') || '/');
         const wrongPassword = url.searchParams.get('error') === '1';
-        return new Response(authPage(redirectTo, wrongPassword), {
-          status: wrongPassword ? 401 : 200,
-          headers: { 'Content-Type': 'text/html; charset=utf-8' }
+        const lockedOut = url.searchParams.get('error') === '2';
+        return new Response(authPage(redirectTo, wrongPassword, lockedOut), {
+          status: lockedOut ? 429 : (wrongPassword ? 401 : 200),
+          headers: Object.assign({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }, OWN_PAGE_HEADERS)
         });
       }
 
@@ -2111,6 +3572,7 @@ async function handleRelayRequest(request, env, ctx) {
     }
 
     if (request.headers.get('Upgrade') === 'websocket') {
+      if (url.pathname === SPEED_API + 'ws') return speedWsEcho(request, proxyOrigin);
       return handleWebSocketUpgrade(request, url, proxyOrigin);
     }
 
@@ -2173,12 +3635,25 @@ async function handleRelayRequest(request, env, ctx) {
       return ipInfoResponse(request);
     }
 
+    // Speed test: the endpoints it measures (before escape recovery, so a proxied
+    // page's own /__relay_speed/ path is never "repaired") and its page.
+    if (url.pathname.indexOf(SPEED_API) === 0) {
+      return handleSpeedApi(request, url, proxyOrigin);
+    }
+    if (url.pathname === SPEED_PATH && isRelayOwnRequest(request, url, proxyOrigin)) {
+      return new Response(speedPage(), {
+        status: 200,
+        headers: Object.assign({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }, OWN_PAGE_HEADERS)
+      });
+    }
+
     // Settings page (theme, browsing mode, debug bar, IP, cookie jar, log out).
     // Like /login and /cookies, a proxied site's own /settings link that escaped
     // to this origin is repaired from the Referer instead (see isRelayOwnRequest).
     if (url.pathname === SETTINGS_PATH && isRelayOwnRequest(request, url, proxyOrigin)) {
       const rpHosts = getRealPathHosts(request);
       if (request.method === 'POST') {
+        if (isCrossSitePost(request, proxyOrigin)) return forbiddenPage();
         let form;
         try {
           form = await request.formData();
@@ -2206,6 +3681,29 @@ async function handleRelayRequest(request, env, ctx) {
             // A stale real-path context would otherwise keep re-routing bare paths.
             headers.append('Set-Cookie', CTX_COOKIE + '=; Path=/; Max-Age=0; Secure; SameSite=Lax');
           }
+        } else if (/^(rtc|keep|iso|ads)_(on|off)$/.test(action)) {
+          const pm = /^(rtc|keep|iso|ads)_(on|off)$/.exec(action);
+          const cur = getPrivFlags(request);
+          cur[pm[1]] = pm[2] === 'on';
+          headers.append('Set-Cookie', privCookieHeader(cur));
+          note = pm[1] + '-' + pm[2];
+        } else if (action === 'frame_set' || action === 'frame_clear') {
+          if (action === 'frame_clear') {
+            headers.append('Set-Cookie', frameCookieHeader(null));
+            note = 'frame-cleared';
+          } else {
+            const fo = normalizeFrameOrigin(form.get('origin'), proxyOrigin);
+            if (fo) {
+              headers.append('Set-Cookie', frameCookieHeader(fo));
+              note = 'frame-set';
+            } else {
+              note = 'frame-invalid';
+            }
+          }
+        } else if (COOKIE_JAR && action === 'cookies_import') {
+          const res = importCookies(request, String(form.get('data') || ''), String(form.get('host') || ''));
+          for (const h of res.headers) headers.append('Set-Cookie', h);
+          note = res.n ? 'imported-' + res.n : 'import-none';
         } else if (action === 'debug_on' || action === 'debug_off') {
           const on = action === 'debug_on';
           headers.append('Set-Cookie', '__relay_debug=' + (on ? '1' : '') + '; Path=/; Max-Age=' + (on ? 86400 : 0) + '; Secure; SameSite=Lax');
@@ -2226,13 +3724,15 @@ async function handleRelayRequest(request, env, ctx) {
         hasPassword: !!(env && env.PASSWORD),
         debugOn: /(?:^|;\s*)__relay_debug=1/.test(request.headers.get('Cookie') || ''),
         realHosts: rpHosts,
+        frameOrigin: getFrameOrigin(request, proxyOrigin),
+        priv: getPrivFlags(request),
         prefill: normalizeSiteInput(url.searchParams.get('site')),
         note: url.searchParams.get('note') || '',
         jar: COOKIE_JAR ? loadJar(request) : null
       });
       return new Response(settingsHtml, {
         status: 200,
-        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
+        headers: Object.assign({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }, OWN_PAGE_HEADERS)
       });
     }
 
@@ -2242,6 +3742,7 @@ async function handleRelayRequest(request, env, ctx) {
     if (COOKIE_JAR && url.pathname === COOKIES_PATH && isRelayOwnRequest(request, url, proxyOrigin)) {
       const jarForPage = loadJar(request);
       if (request.method === 'POST') {
+        if (isCrossSitePost(request, proxyOrigin)) return forbiddenPage();
         let form;
         try {
           form = await request.formData();
@@ -2258,7 +3759,7 @@ async function handleRelayRequest(request, env, ctx) {
       }
       return new Response(cookiesPage(jarForPage), {
         status: 200,
-        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }
+        headers: Object.assign({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' }, OWN_PAGE_HEADERS)
       });
     }
 
@@ -2360,7 +3861,7 @@ async function handleRelayRequest(request, env, ctx) {
     if (!targetUrl) {
       return new Response(buildHomeHtml(!!(env && env.PASSWORD)), {
         status: 200,
-        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store' }
+        headers: Object.assign({ 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'private, no-store' }, OWN_PAGE_HEADERS)
       });
     }
 
@@ -2422,6 +3923,13 @@ async function handleRelayRequest(request, env, ctx) {
       return new Response(null, { status: 204 });
     }
 
+    // Private, loopback, link-local and reserved addresses and local-only names
+    // (see isBlockedTarget). Checked after derived-host translation, so the name
+    // that would really be fetched is the one judged.
+    if (isBlockedTarget(parsedTarget.hostname)) {
+      return errorResponse(proxyOrigin, 403, 'Address not allowed', 'This relay does not connect to private, local or reserved addresses.', null, parsedTarget.href);
+    }
+
     if (BLOCKED_HOSTS.test(parsedTarget.hostname)) return new Response(null, { status: 204 });
 
     // Game context (see GAME_MODE): the target itself, or the page that made
@@ -2439,10 +3947,32 @@ async function handleRelayRequest(request, env, ctx) {
     }
     // Ad / analytics requests from a game: refuse like an ad-blocker would, so
     // the SDK's own "no ads" path runs instead of the game waiting on them.
-    if (gameCtx && GAME_BLOCK_ADS && GAME_AD_HOSTS.test(parsedTarget.hostname)) {
-      return new Response(null, { status: 403, headers: { 'Cache-Control': 'no-store', 'X-Relay-Blocked': '1' } });
+    const privFlags = getPrivFlags(request);
+    if (gameCtx && GAME_BLOCK_ADS && !privFlags.ads && GAME_AD_HOSTS.test(parsedTarget.hostname)) {
+      // 204 for a request that sends something (an auction, a beacon), 403 for a
+      // fetch (a script, a pixel, a frame): see GAME_BLOCK_ADS.
+      const sends = request.method !== 'GET' && request.method !== 'HEAD';
+      return new Response(null, { status: sends ? 204 : 403, headers: { 'Cache-Control': 'no-store', 'X-Relay-Blocked': '1' } });
     }
     const gameAsset = gameCtx && GAME_ASSET_PATH.test(parsedTarget.pathname);
+
+    // Game frames load from the second hostname when one is set (see
+    // normalizeFrameOrigin). Only a frame navigation to a game-frame host is
+    // moved; the cookie that names the hostname exists only on the relay's main
+    // origin, so a request already on the second hostname is never redirected
+    // again. unsafe-url keeps the full portal URL as the Referer across the
+    // cross-origin hop, which the game reads as document.referrer.
+    if (GAME_MODE && request.method === 'GET' &&
+        /^(iframe|frame)$/.test(request.headers.get('Sec-Fetch-Dest') || '') &&
+        GAME_FRAME_HOSTS.test(parsedTarget.hostname)) {
+      const frameOrigin = getFrameOrigin(request, proxyOrigin);
+      if (frameOrigin) {
+        return new Response(null, {
+          status: 302,
+          headers: { 'Location': frameOrigin + '/' + parsedTarget.href, 'Referrer-Policy': 'unsafe-url', 'Cache-Control': 'no-store' }
+        });
+      }
+    }
 
     // Edge cache: identical proxied requests skip origin + rewriting entirely.
     // GET-only — the Cache API throws on non-GET requests.
@@ -2527,7 +4057,7 @@ async function handleRelayRequest(request, env, ctx) {
       // relying on 0-TTL handling.
       cf: (noEdgeCache || cookieHeader || (jarOn && !gameAsset && !/^(script|style|image|font)$/.test(fetchDest)))
         ? undefined
-        : { cacheEverything: true, cacheTtlByStatus: { '200-299': 300, '400-499': 1, '500-599': 1 } }
+        : { cacheEverything: true, cacheTtlByStatus: { '200-299': gameAsset ? 86400 : (gameCtx ? 3600 : 300), '400-499': 1, '500-599': 1 } }
     };
     if (cookieHeader) upstreamInit.headers.set('Cookie', cookieHeader);
 
@@ -2536,11 +4066,22 @@ async function handleRelayRequest(request, env, ctx) {
     // request, silently dropping POST bodies (breaks GraphQL calls, search
     // suggestions, and anything else proxied fetch/XHR calls send as POST).
     if (!['GET', 'HEAD'].includes(request.method) && request.body) {
-      upstreamInit.body = request.body;
-      upstreamInit.duplex = 'half';
+      const authBody = await maybeRewriteAuthBody(request, parsedTarget, proxyOrigin, pageCtx);
+      if (authBody !== null) {
+        upstreamInit.body = authBody;
+      } else {
+        upstreamInit.body = request.body;
+        upstreamInit.duplex = 'half';
+      }
     }
 
     const upstreamHref = stripProxyFromQuery(parsedTarget, proxyOrigin, pageCtx.origin);
+    // Long-polling (socket.io's polling transport, Engine.IO, SSE-like endpoints)
+    // holds a response for 25-30 s before sending headers, which the 20 s header
+    // timeout read as a dead target and turned into a 502: "connection error".
+    // Game traffic and anything that looks like long-polling gets 90 s.
+    const upstreamTimeout = (gameCtx || /\/socket\.io\/|\/engine\.io\/|[?&]transport=polling|[?&]EIO=/i.test(parsedTarget.pathname + parsedTarget.search))
+      ? 90000 : undefined;
 
     let upstream;
     try {
@@ -2550,13 +4091,26 @@ async function handleRelayRequest(request, env, ctx) {
         // method and body semantics, the address bar and one-shot content all
         // behave naturally - and each hop passes through the Worker again, so
         // cookies set on a redirect are stored before the next hop is made.
-        upstream = await fetchUpstream(upstreamHref, Object.assign({}, upstreamInit, { redirect: 'manual' }));
-        storeSetCookies(jar, new URL(upstreamHref), getSetCookies(upstream.headers));
+        upstream = await fetchUpstream(upstreamHref, Object.assign({}, upstreamInit, { redirect: 'manual' }), upstreamTimeout, { retry5xx: gameCtx && GAME_RETRY && !GAME_AD_HOSTS.test(parsedTarget.hostname) });
+        storeSetCookies(jar, new URL(upstreamHref), getSetCookies(upstream.headers), privFlags.keep ? 30 * 24 * 3600 * 1000 : 0);
       } else {
-        upstream = await fetchUpstream(upstreamHref, upstreamInit);
+        upstream = await fetchUpstream(upstreamHref, upstreamInit, upstreamTimeout, { retry5xx: gameCtx && GAME_RETRY && !GAME_AD_HOSTS.test(parsedTarget.hostname) });
       }
     } catch (error) {
       return errorResponse(proxyOrigin, 502, "Couldn't reach that address", 'The request to the target failed before any response came back.', (derivedHostHint(parsedTarget.hostname, proxyOrigin) + ' ' + error.message).trim(), parsedTarget.href);
+    }
+
+    // Clear-Site-Data: a logout that asks the browser to clear the site's cookies.
+    // The header itself is stripped below (it must never act on the relay's own
+    // storage), so the cookie part is honoured against the JAR instead.
+    if (jarOn && /"(cookies|\*)"/i.test(upstream.headers.get('Clear-Site-Data') || '')) {
+      const csdHost = parsedTarget.hostname.toLowerCase();
+      for (const [name, meta] of Array.from(jar.raw)) {
+        if (csdHost === meta.key || csdHost.endsWith('.' + meta.key)) {
+          jar.ops.push(jarExpireHeader(name));
+          jar.raw.delete(name);
+        }
+      }
     }
 
     // The FINAL url after any redirects fetch() followed. Captured BEFORE any
@@ -2632,7 +4186,11 @@ async function handleRelayRequest(request, env, ctx) {
     // text/html below, which real-world XHTML renders under fine; the one
     // known hazard is XHTML's legal self-closing external <script/>,
     // which HTML parsing treats as an unclosed <script> tag.
-    const isHtml = !nullBodyStatus &&
+    // A response the server marks as a download (Content-Disposition: attachment)
+    // is a file, even when its type is text/html: it must reach the browser byte
+    // for byte, not with the relay's scripts injected into it.
+    const isAttachment = /^\s*attachment/i.test(upstream.headers.get('content-disposition') || '');
+    const isHtml = !nullBodyStatus && !isAttachment &&
       (contentType.includes('text/html') || contentType.includes('application/xhtml+xml'));
 
     // Non-HTML: stream through untouched, but for static asset types (JS,
@@ -2653,6 +4211,30 @@ async function handleRelayRequest(request, env, ctx) {
       // general "rewrite URLs in any response" rule, which would risk
       // corrupting arbitrary application code that uses URL-like strings
       // for its own internal logic.
+      // HLS / DASH manifests (see rewriteHlsPlaylist). Live playlists are never
+      // cached (noEdgeCache above); a body too large to be a manifest is handed
+      // back untouched.
+      if (request.method === 'GET' && upstream.status === 200 && !nullBodyStatus &&
+          (isHlsPlaylist(contentType, parsedTarget.pathname) || isDashManifest(contentType, parsedTarget.pathname)) &&
+          parseInt(upstream.headers.get('content-length') || '0', 10) < MANIFEST_MAX_BYTES) {
+        const manifestText = await upstream.text();
+        let manifestOut = manifestText;
+        if (manifestText.length < MANIFEST_MAX_BYTES) {
+          const manifestBase = upstreamFinalUrl || parsedTarget.href;
+          manifestOut = isHlsPlaylist(contentType, parsedTarget.pathname)
+            ? rewriteHlsPlaylist(manifestText, manifestBase, proxyOrigin)
+            : rewriteDashManifest(manifestText, manifestBase, proxyOrigin);
+        }
+        const manifestHeaders = new Headers(upstream.headers);
+        withJarCookies(manifestHeaders, jarSetCookies);
+        // .text() already decoded the body: stale length / encoding claims would
+        // truncate or fail it in the browser.
+        manifestHeaders.delete('Content-Encoding');
+        manifestHeaders.delete('Content-Length');
+        manifestHeaders.delete('Transfer-Encoding');
+        return new Response(manifestOut, { status: 200, headers: manifestHeaders });
+      }
+
       if (SEARCH_DATA_HOSTS.has(parsedTarget.hostname) && !nullBodyStatus) {
         const text = await upstream.text();
         const rewritten = rewriteEmbeddedUrls(text, upstreamFinalUrl || parsedTarget.href, proxyOrigin);
@@ -2681,9 +4263,20 @@ async function handleRelayRequest(request, env, ctx) {
         // the 24 h extension actually helps.
         const upstreamCC = (headers.get('Cache-Control') || '').toLowerCase();
         const maxAgeMatch = upstreamCC.match(/max-age\s*=\s*(\d+)/);
-        const upstreamForbids = /(?:^|,)\s*(?:no-store|no-cache|private)\b/.test(upstreamCC) ||
+        const hardForbids = /(?:^|,)\s*(?:no-store|private)\b/.test(upstreamCC);
+        let upstreamForbids = hardForbids || /(?:^|,)\s*no-cache\b/.test(upstreamCC) ||
           (maxAgeMatch ? parseInt(maxAgeMatch[1], 10) === 0 : false);
-        if (!upstreamForbids && !maxAgeMatch) headers.set('Cache-Control', 'public, max-age=86400');
+        if (gameAsset && upstreamForbids && !hardForbids) {
+          // Versioned game bundles are often sent no-cache / max-age=0, which
+          // makes every replay re-download them (and burns Worker requests).
+          // Keep them for an hour; no-store and private are still honoured.
+          headers.set('Cache-Control', 'public, max-age=3600');
+          upstreamForbids = false;
+        } else if (!upstreamForbids && !maxAgeMatch) {
+          // stale-while-revalidate: a visit after the day still paints from cache while
+          // the browser refreshes the file in the background.
+          headers.set('Cache-Control', 'public, max-age=86400, stale-while-revalidate=604800');
+        }
         withJarCookies(headers, jarSetCookies);
         const asset = new Response(upstream.body, {
           status: upstream.status,
@@ -2747,6 +4340,16 @@ async function handleRelayRequest(request, env, ctx) {
     // The injected client script lives at INJECT_PATH (cached for a year); the
     // page only gets a tiny config script plus a <script src> carrying the hash.
     const injected = await getInjected(proxyOrigin, COOKIE_JAR);
+    // A document served by a host that hosts the game itself runs the client
+    // script in lean mode (see GAME_FRAME_HOSTS).
+    let leanFrame = false;
+    if (GAME_MODE) {
+      try {
+        leanFrame = GAME_FRAME_HOSTS.test(new URL(baseUrl).hostname);
+      } catch {
+        leanFrame = false;
+      }
+    }
 
     const rewriter = new HTMLRewriter()
       .on('meta[name]', new MetaReferrerRewriter())
@@ -2771,12 +4374,18 @@ async function handleRelayRequest(request, env, ctx) {
       .on('meta[http-equiv]', new MetaRefreshRewriter(baseUrl, proxyOrigin))
       .on('meta[http-equiv]', new MetaCspRemover())
       .on('head', new BaseTagInjector(proxiedBase))
-      .on('head', new ScriptInjector(proxyOrigin, spoofPath, gameCtx, injected.ver));
+      .on('head', new ScriptInjector(proxyOrigin, spoofPath, gameCtx, injected.ver, leanFrame, privFlags));
 
     const transformed = rewriter.transform(upstream);
 
+    // HTMLRewriter passes the bytes it does not touch through unchanged, so the
+    // document stays in its own encoding. Labelling every page utf-8 turned
+    // Shift_JIS, GBK, windows-1251... pages into mojibake. Keep the charset the
+    // server declared; without one, say nothing and let the browser read the
+    // page's own <meta charset>.
+    const charsetMatch = /charset\s*=\s*"?([^;"\s]+)/i.exec(contentType);
     const htmlHeaders = new Headers({
-      'Content-Type': 'text/html; charset=utf-8',
+      'Content-Type': charsetMatch ? 'text/html; charset=' + charsetMatch[1] : 'text/html',
       // A page built with the visitor's cookies must not be stored by shared caches.
       'Cache-Control': (cookieHeader || jarSetCookies.length) ? 'private, no-cache' : 'public, max-age=60'
     });
@@ -2904,6 +4513,23 @@ function buildUpstreamHeaders(request, proxyOrigin, targetOrigin, pageCtxArg) {
     headers.set('Origin', pageCtx.origin || targetOrigin);
   }
 
+  // Sec-Fetch-Site describes how the request relates to the PAGE that made it.
+  // The browser sees page and target both on the relay and sends same-origin
+  // for everything; the real site would have said same-site or cross-site, and a
+  // server (or a game's sitelock) that answers differently by it - "only when
+  // embedded by our own portal" - would answer the relay's request wrongly.
+  // 'none' (a navigation the person started) is left as it is.
+  const sfs = headers.get('Sec-Fetch-Site');
+  if (sfs && sfs !== 'none' && pageCtx.origin) {
+    try {
+      const pu = new URL(pageCtx.origin);
+      const tu = new URL(targetOrigin);
+      headers.set('Sec-Fetch-Site', pu.origin === tu.origin ? 'same-origin' : (siteOf(pu.hostname) === siteOf(tu.hostname) ? 'same-site' : 'cross-site'));
+    } catch {
+      // keep what the browser sent
+    }
+  }
+
   return headers;
 }
 
@@ -2973,7 +4599,7 @@ async function fetchWithTimeout(url, init, timeoutMs) {
 // making a real rate limit more likely to be hit than for ordinary
 // browsing. Capped at 2s and one attempt so a single request can never
 // stall for long chasing a throttle that isn't going to clear soon.
-async function fetchUpstream(url, init, timeoutMs) {
+async function fetchUpstream(url, init, timeoutMs, opts) {
   const method = String(init.method || 'GET').toUpperCase();
   const retryable = !init.body && (method === 'GET' || method === 'HEAD');
   let response;
@@ -2996,8 +4622,20 @@ async function fetchUpstream(url, init, timeoutMs) {
     }
   }
 
+  // Game traffic (opts.retry5xx): one more try, shortly after, for a transient
+  // server error or a Cloudflare edge status. Only for GET/HEAD without a body.
+  if (opts && opts.retry5xx && retryable && TRANSIENT_STATUSES.has(response.status)) {
+    await sleep(250);
+    try {
+      response = await fetchWithTimeout(url, init, timeoutMs);
+    } catch {
+      // keep the failed response; the caller shows its own error
+    }
+  }
+
   return response;
 }
+const TRANSIENT_STATUSES = new Set([500, 502, 503, 504, 520, 521, 522, 523, 524]);
 
 // Content-types safe to cache aggressively client-side: static, commonly
 // content-hashed, and re-requested often by proxied SPAs. Deliberately
@@ -3025,7 +4663,9 @@ const UNSAFE_RESPONSE_HEADERS = [
   'referrer-policy', 'strict-transport-security', 'clear-site-data',
   'content-security-policy', 'content-security-policy-report-only', 'x-frame-options',
   'link', 'report-to', 'reporting-endpoints', 'nel', 'alt-svc',
-  'expect-ct', 'public-key-pins', 'public-key-pins-report-only'
+  'expect-ct', 'public-key-pins', 'public-key-pins-report-only',
+  'cross-origin-opener-policy', 'cross-origin-opener-policy-report-only',
+  'cross-origin-embedder-policy', 'cross-origin-embedder-policy-report-only'
 ];
 
 // Removes headers from a passthrough response. Only re-wraps — a cheap
@@ -3125,6 +4765,51 @@ function rewriteEmbeddedUrls(text, baseUrl, proxyOrigin) {
   });
 }
 
+// ---- Streaming manifests ------------------------------------------------------
+// An HLS playlist (.m3u8) or DASH manifest (.mpd) lists the media files a player
+// then fetches itself. Relative entries resolve against the (proxied) manifest URL
+// and need nothing, but an ABSOLUTE entry would be fetched directly from the CDN,
+// around the relay (showing the visitor's address, and failing hotlink checks that
+// expect the page's Referer), and a ROOT-relative one would escape to the relay's
+// root. Those are rewritten to the relay; plain relative ones are left alone.
+const MANIFEST_MAX_BYTES = 2 * 1024 * 1024;
+
+function isHlsPlaylist(contentType, pathname) {
+  return /mpegurl/i.test(contentType) || /\.m3u8$/i.test(pathname);
+}
+
+function isDashManifest(contentType, pathname) {
+  return /dash\+xml/i.test(contentType) || /\.mpd$/i.test(pathname);
+}
+
+function proxifyMediaUri(u, baseUrl, proxyOrigin) {
+  const t = String(u).trim();
+  if (!t || /^(data|blob):/i.test(t) || t.charAt(0) === '#') return u;
+  if (!/^(https?:)?\/\//i.test(t) && t.charAt(0) !== '/') return u;
+  if (t.indexOf(proxyOrigin + '/') === 0) return u;
+  try {
+    return proxyOrigin + '/' + new URL(t, baseUrl).href;
+  } catch {
+    return u;
+  }
+}
+
+function rewriteHlsPlaylist(text, baseUrl, proxyOrigin) {
+  return text.split(/\r?\n/).map((line) => {
+    if (!line) return line;
+    if (line.charAt(0) === '#') {
+      return line.replace(/URI="([^"]*)"/g, (m, u) => 'URI="' + proxifyMediaUri(u, baseUrl, proxyOrigin) + '"');
+    }
+    return proxifyMediaUri(line, baseUrl, proxyOrigin);
+  }).join('\n');
+}
+
+function rewriteDashManifest(text, baseUrl, proxyOrigin) {
+  return text
+    .replace(/(<BaseURL\b[^>]*>)([^<]*)(<\/BaseURL>)/g, (m, open, u, close) => open + proxifyMediaUri(u, baseUrl, proxyOrigin) + close)
+    .replace(/\b(media|initialization|sourceURL|index)="([^"]*)"/g, (m, attr, u) => attr + '="' + proxifyMediaUri(u, baseUrl, proxyOrigin) + '"');
+}
+
 // Major search engines wrap result links in a server-side click-tracking
 // redirect that serves an interstitial page whose own JS then navigates
 // onward — commonly via a direct, unpatchable location assignment straight
@@ -3136,7 +4821,7 @@ function rewriteEmbeddedUrls(text, baseUrl, proxyOrigin) {
 // URL unchanged if no known pattern matches — never breaks a link.
 // Cheap pre-check: a tracking redirect has /ck/a, /url or /l as a whole path
 // segment, so anything else (nearly every link) skips the URL parse below.
-const TRACKING_HINT = /(^|\/)ck\/a(\?|#|$)|(^|\/)url(\?|#|$)|(^|\/)l(\/|\?|#|$)/i;
+const TRACKING_HINT = /(^|\/)ck\/a(\?|#|$)|(^|\/)url(\?|#|$)|(^|\/)l(\/|\?|#|$)|\/RU=/i;
 
 function decodeTrackingRedirect(rawValue, baseUrl) {
   if (!TRACKING_HINT.test(rawValue)) return null;
@@ -3165,8 +4850,22 @@ function decodeTrackingRedirect(rawValue, baseUrl) {
 
   // Google: /url?q=<url-encoded destination>
   if (/^\/url$/i.test(u.pathname) && /(^|\.)google\.[a-z.]+$/i.test(u.hostname)) {
-    const q = u.searchParams.get('q');
+    const q = u.searchParams.get('q') || u.searchParams.get('url');
     if (q && /^https?:\/\//i.test(q)) return q;
+    return null;
+  }
+
+  // Yahoo: r.search.yahoo.com/.../RU=<url-encoded destination>/RK=...
+  if (/(^|\.)search\.yahoo\.com$/i.test(u.hostname)) {
+    const ym = /\/RU=([^\/]+)/.exec(u.pathname);
+    if (ym) {
+      try {
+        const yd = decodeURIComponent(ym[1]);
+        if (/^https?:\/\//i.test(yd)) return yd;
+      } catch {
+        // fall through
+      }
+    }
     return null;
   }
 
@@ -3395,15 +5094,18 @@ async function getInjected(proxyOrigin, cookieJar) {
 // cacheable file. If an inline script is ever blocked the file falls back to
 // normal mode, so a failure here costs a feature, never the page.
 class ScriptInjector {
-  constructor(proxyOrigin, realPath, gameMode, ver) {
+  constructor(proxyOrigin, realPath, gameMode, ver, lean, flags) {
     this.proxyOrigin = proxyOrigin;
     this.realPath = realPath || '';
     this.gameMode = !!gameMode;
     this.ver = ver;
+    this.lean = !!lean;
+    this.rtc = !!(flags && flags.rtc);
+    this.iso = !!(flags && flags.iso);
   }
   element(el) {
     const cfg = 'window.__relayCfg={p:' + JSON.stringify(this.realPath).replace(/</g, '\\u003c') +
-      ',g:' + (this.gameMode ? 1 : 0) + '};';
+      ',g:' + (this.gameMode ? 1 : 0) + ',l:' + (this.lean ? 1 : 0) + ',r:' + (this.rtc ? 1 : 0) + ',i:' + (this.iso ? 1 : 0) + '};';
     const src = this.proxyOrigin + INJECT_PATH + '?v=' + this.ver;
     el.prepend('<script>' + cfg + '</script><script src="' + escapeHtml(src) + '"></script>', { html: true });
   }
@@ -3423,6 +5125,13 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       // Game context (see GAME_MODE on the server): keeps the relay's debug
       // button from covering a game unless debug mode is on.
       var relayGame = !!(self.__relayCfg && self.__relayCfg.g);
+      // Lean mode: this document hosts a game itself (see GAME_FRAME_HOSTS), so
+      // the DOM mutation watcher is not started.
+      var relayLean = !!(self.__relayCfg && self.__relayCfg.l);
+      // WebRTC protection (Settings -> Privacy): see the RTCPeerConnection patch.
+      var relayRtc = !!(self.__relayCfg && self.__relayCfg.r);
+      // Storage isolation (Settings -> Privacy and sign-ins).
+      var relayIso = !!(self.__relayCfg && self.__relayCfg.i);
       // Cookie jar (see COOKIE_JAR on the server): document.cookie is replaced
       // by a shim over the jar cookies. Everything in this script that needs
       // the page's REAL cookie string (the relay's own debug and context
@@ -3460,6 +5169,13 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       try {
         Object.defineProperty(navigator, 'onLine', { value: true, configurable: true });
       } catch (e) {}
+      // The page is told it is online (above); an 'offline' EVENT - one flaky moment
+      // on the visitor's own connection - would still make an app such as YouTube
+      // lay "You're offline" over a page that is working. It is stopped before the
+      // page's own listeners see it.
+      try {
+        window.addEventListener('offline', function(e) { e.stopImmediatePropagation(); }, true);
+      } catch (e) {}
 
       // document.baseURI is "<proxyOrigin>/<realAbsoluteUrl>" (see
       // BaseTagInjector). Strip the proxy prefix to recover the real
@@ -3489,6 +5205,135 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
           relaySpoofPath = '';
         }
       }
+
+      // --- Storage isolation (opt-in) --------------------------------------
+      // Every proxied site lives on the relay's origin, so they all share one
+      // localStorage, sessionStorage, IndexedDB and cache storage: two sites that use
+      // the same key overwrite each other, and one can read another's tokens. With
+      // isolation on, each real origin gets its own namespace, applied by prefixing
+      // keys and database / cache names. Storage the relay itself needs (its debug
+      // log, the navigation guard counter) is read through relayNativeSession,
+      // captured BEFORE the replacement.
+      var relayNativeSession = null;
+      try { relayNativeSession = window.sessionStorage; } catch (e) {}
+      try {
+        if (relayIso) {
+          var relayNsOrigin = '';
+          try { relayNsOrigin = new URL(realBase()).origin; } catch (e) {}
+          if (relayNsOrigin) {
+            var relayNs = '__rs:' + relayNsOrigin + '|';
+            var relayWrapStorage = function(nat) {
+              var keysOf = function() {
+                var out = [];
+                for (var i = 0; i < nat.length; i++) {
+                  var k = nat.key(i);
+                  if (k !== null && k.indexOf(relayNs) === 0) out.push(k.slice(relayNs.length));
+                }
+                return out;
+              };
+              var api = {
+                getItem: function(k) { return nat.getItem(relayNs + k); },
+                setItem: function(k, v) { nat.setItem(relayNs + k, v); },
+                removeItem: function(k) { nat.removeItem(relayNs + k); },
+                clear: function() { var ks = keysOf(); for (var i = 0; i < ks.length; i++) nat.removeItem(relayNs + ks[i]); },
+                key: function(i) { var ks = keysOf(); return i >= 0 && i < ks.length ? ks[i] : null; }
+              };
+              return new Proxy(api, {
+                get: function(t, p) {
+                  if (p === 'length') return keysOf().length;
+                  if (typeof p === 'symbol') return p === Symbol.toStringTag ? 'Storage' : undefined;
+                  if (Object.prototype.hasOwnProperty.call(api, p)) return api[p];
+                  var v = nat.getItem(relayNs + p);
+                  return v === null ? undefined : v;
+                },
+                set: function(t, p, v) { if (typeof p === 'string') nat.setItem(relayNs + p, v); return true; },
+                deleteProperty: function(t, p) { if (typeof p === 'string') nat.removeItem(relayNs + p); return true; },
+                has: function(t, p) {
+                  return typeof p === 'string' && (p === 'length' || Object.prototype.hasOwnProperty.call(api, p) || nat.getItem(relayNs + p) !== null);
+                },
+                ownKeys: function() { return keysOf(); },
+                getOwnPropertyDescriptor: function(t, p) {
+                  if (typeof p !== 'string') return undefined;
+                  var v = nat.getItem(relayNs + p);
+                  return v === null ? undefined : { value: v, writable: true, enumerable: true, configurable: true };
+                }
+              });
+            };
+            ['localStorage', 'sessionStorage'].forEach(function(name) {
+              try {
+                var nat = window[name];
+                var wrapped = relayWrapStorage(nat);
+                Object.defineProperty(window, name, { get: function() { return wrapped; }, configurable: true, enumerable: true });
+              } catch (e) {}
+            });
+            var relayDbName = function(n) { return relayNs + String(n); };
+            var relayDbStrip = function(n) { return typeof n === 'string' && n.indexOf(relayNs) === 0 ? n.slice(relayNs.length) : n; };
+            try {
+              if (window.IDBFactory && IDBFactory.prototype) {
+                var idbOpen = IDBFactory.prototype.open;
+                var idbDelete = IDBFactory.prototype.deleteDatabase;
+                var idbList = IDBFactory.prototype.databases;
+                IDBFactory.prototype.open = function(name) {
+                  var a = Array.prototype.slice.call(arguments);
+                  a[0] = relayDbName(name);
+                  return idbOpen.apply(this, a);
+                };
+                IDBFactory.prototype.deleteDatabase = function(name) {
+                  var a = Array.prototype.slice.call(arguments);
+                  a[0] = relayDbName(name);
+                  return idbDelete.apply(this, a);
+                };
+                if (idbList) {
+                  IDBFactory.prototype.databases = function() {
+                    return idbList.call(this).then(function(list) {
+                      return list.filter(function(d) { return d && typeof d.name === 'string' && d.name.indexOf(relayNs) === 0; })
+                        .map(function(d) { return { name: relayDbStrip(d.name), version: d.version }; });
+                    });
+                  };
+                }
+              }
+              if (window.IDBDatabase && IDBDatabase.prototype) {
+                var dbNameDesc = Object.getOwnPropertyDescriptor(IDBDatabase.prototype, 'name');
+                if (dbNameDesc && dbNameDesc.get) {
+                  Object.defineProperty(IDBDatabase.prototype, 'name', {
+                    get: function() { return relayDbStrip(dbNameDesc.get.call(this)); },
+                    configurable: true,
+                    enumerable: dbNameDesc.enumerable
+                  });
+                }
+              }
+            } catch (e) {}
+            try {
+              if (window.CacheStorage && CacheStorage.prototype) {
+                ['open', 'has', 'delete'].forEach(function(m) {
+                  var orig = CacheStorage.prototype[m];
+                  if (typeof orig !== 'function') return;
+                  CacheStorage.prototype[m] = function(name) {
+                    var a = Array.prototype.slice.call(arguments);
+                    a[0] = relayDbName(name);
+                    return orig.apply(this, a);
+                  };
+                });
+                var cacheKeys = CacheStorage.prototype.keys;
+                if (cacheKeys) {
+                  CacheStorage.prototype.keys = function() {
+                    return cacheKeys.call(this).then(function(ks) {
+                      return ks.filter(function(k) { return k.indexOf(relayNs) === 0; }).map(relayDbStrip);
+                    });
+                  };
+                }
+                var cacheMatch = CacheStorage.prototype.match;
+                if (cacheMatch) {
+                  CacheStorage.prototype.match = function(req, opts) {
+                    if (opts && opts.cacheName) opts = Object.assign({}, opts, { cacheName: relayDbName(opts.cacheName) });
+                    return cacheMatch.call(this, req, opts);
+                  };
+                }
+              }
+            } catch (e) {}
+          }
+        }
+      } catch (e) {}
 
       // --- Cookie jar: document.cookie shim --------------------------------
       // The Worker keeps each site's cookies as one relay cookie per upstream
@@ -3651,8 +5496,18 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
           return null;
         }
         if (/^\\/url$/i.test(u.pathname) && /(^|\\.)google\\.[a-z.]+$/i.test(u.hostname)) {
-          var q = u.searchParams.get('q');
+          var q = u.searchParams.get('q') || u.searchParams.get('url');
           if (q && /^https?:\\/\\//i.test(q)) return q;
+          return null;
+        }
+        if (/(^|\\.)search\\.yahoo\\.com$/i.test(u.hostname)) {
+          var ym = /\\/RU=([^\\/]+)/.exec(u.pathname);
+          if (ym) {
+            try {
+              var yd = decodeURIComponent(ym[1]);
+              if (/^https?:\\/\\//i.test(yd)) return yd;
+            } catch (e) {}
+          }
           return null;
         }
         if (/^\\/l\\/?$/i.test(u.pathname) && /(^|\\.)duckduckgo\\.com$/i.test(u.hostname)) {
@@ -3682,19 +5537,31 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       var RELAY_HOST = '';
       try { RELAY_HOST = new URL(proxyOrigin).host; } catch (e) {}
       function relayIsCaptchaUrl(u) {
-        return /^https?:\\/\\/([^\\/?#]*\\.)?(hcaptcha\\.com|challenges\\.cloudflare\\.com|arkoselabs\\.com|funcaptcha\\.com|geetest\\.com|geevisit\\.com|friendlycaptcha\\.com|captcha-delivery\\.com|datadome\\.co|recaptcha\\.net)(\\/|\\?|#|$)/i.test(u) ||
+        return /^https?:\\/\\/([^\\/?#]*\\.)?(hcaptcha\\.com|challenges\\.cloudflare\\.com|arkoselabs\\.com|funcaptcha\\.com|geetest\\.com|geevisit\\.com|friendlycaptcha\\.com|captcha-delivery\\.com|datadome\\.co|recaptcha\\.net|mtcaptcha\\.com|smartcaptcha\\.yandexcloud\\.net|captcha-api\\.yandex\\.ru|captcha\\.qq\\.com|qcloud\\.com|procaptcha\\.io|lemincaptcha\\.com|px-cloud\\.net|perimeterx\\.net|px-cdn\\.net)(\\/|\\?|#|$)/i.test(u) ||
           /^https?:\\/\\/(www\\.)?(google\\.com|gstatic\\.com)\\/recaptcha\\//i.test(u);
+      }
+      // Sign-in providers (OAuth / OpenID / social login) check the page's origin the
+      // same way a captcha does: the widget or authorize URL carries it as origin=,
+      // parent=, redirect_uri=... (often in the fragment, which never reaches the
+      // Worker), and the page's script fills it in from location. Same repair.
+      function relayIsAuthUrl(u) {
+        return /^https?:\\/\\/([^\\/?#]*\\.)?(accounts\\.google\\.com|facebook\\.com|facebook\\.net|appleid\\.apple\\.com|login\\.microsoftonline\\.com|login\\.live\\.com|b2clogin\\.com|auth0\\.com|okta\\.com|oktapreview\\.com|onelogin\\.com|github\\.com|discord\\.com|slack\\.com|linkedin\\.com|twitter\\.com|x\\.com|id\\.twitch\\.tv|id\\.atlassian\\.com|auth\\.openai\\.com|accounts\\.spotify\\.com)(\\/|\\?|#|$)/i.test(u);
       }
       function relayFixCaptchaUrl(abs) {
         try {
-          if (!RELAY_HOST || (abs.indexOf(RELAY_HOST) === -1 && abs.indexOf('co=') === -1) || !relayIsCaptchaUrl(abs)) return abs;
+          if (!RELAY_HOST || (abs.indexOf(RELAY_HOST) === -1 && abs.indexOf('co=') === -1) || !(relayIsCaptchaUrl(abs) || relayIsAuthUrl(abs))) return abs;
           var q = abs.search(/[?#]/);
           if (q < 0) return abs;
           var base = new URL(realBase());
-          var tail = abs.slice(q).replace(/([?&#](?:host|hostname|domain|parent|origin)=)([^&#]*)/gi, function(m, pre, val) {
+          var tail = abs.slice(q).replace(/([?&#](?:host|hostname|domain|parent|origin|redirect_uri|redirect_url|app_origin|ancestor_origins)=)([^&#]*)/gi, function(m, pre, val) {
             var dv;
             try { dv = decodeURIComponent(val); } catch (e) { return m; }
-            if (dv === proxyOrigin || dv.indexOf(proxyOrigin + '/') === 0) return pre + encodeURIComponent(base.origin);
+            if (dv === proxyOrigin || dv.indexOf(proxyOrigin + '/') === 0) {
+              // keep a path (redirect_uri=<relay>/callback); drop a relay wrapper
+              var restPath = dv.slice(proxyOrigin.length);
+              if (/^\\/https?:\\/\\//i.test(restPath)) return pre + encodeURIComponent(restPath.slice(1));
+              return pre + encodeURIComponent(base.origin + restPath);
+            }
             if (dv === RELAY_HOST) return pre + encodeURIComponent(base.host);
             return m;
           });
@@ -3717,7 +5584,25 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         }
       }
 
+      // toProxied is called for every URL an app writes (images, scripts, XHRs): a
+      // small memo keyed on the raw string, dropped whenever the document's base
+      // changes, saves re-parsing the same strings.
+      var relayProxMemo = new Map();
+      var relayProxBase = '';
       function toProxied(raw) {
+        if (typeof raw !== 'string' || !raw) return raw;
+        var b = document.baseURI;
+        if (b !== relayProxBase) { relayProxMemo.clear(); relayProxBase = b; }
+        var hit = relayProxMemo.get(raw);
+        if (hit !== undefined) return hit;
+        var out = toProxiedUncached(raw);
+        if (raw.length < 600) {
+          if (relayProxMemo.size >= 2000) relayProxMemo.clear();
+          relayProxMemo.set(raw, out);
+        }
+        return out;
+      }
+      function toProxiedUncached(raw) {
         try {
           if (typeof raw !== 'string' || !raw) return raw;
           if (/^(data|blob|javascript):/i.test(raw)) return raw;
@@ -3796,6 +5681,23 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       }
 
       var RELAY_URL_ATTR_NAMES = { href: 1, src: 1, action: 1, formaction: 1, data: 1, poster: 1 };
+      // The getters below hand the page the REAL url (so frameworks find no mismatch). That
+      // is wrong at one moment: inside a click / key / submit handler, page code very often
+      // navigates with what it reads (location.href = link.href, which is how Google's
+      // result and paging links work), and the real url leaves the relay. In such a handler
+      // a link's href and a form's action are returned in their proxied form instead. Not
+      // in real-path mode, where routers read the real path from the address bar.
+      var RELAY_NAV_ATTR_NAMES = { href: 1, action: 1, formaction: 1 };
+      var RELAY_NAV_EVENTS = { click: 1, auxclick: 1, dblclick: 1, mousedown: 1, mouseup: 1, pointerdown: 1, pointerup: 1, touchstart: 1, touchend: 1, keydown: 1, keyup: 1, keypress: 1, submit: 1, contextmenu: 1 };
+      function relayInNavEvent() {
+        try {
+          if (relaySpoofPath) return false;
+          var ev = window.event;
+          return !!(ev && RELAY_NAV_EVENTS[ev.type]);
+        } catch (e) {
+          return false;
+        }
+      }
 
       try {
         Element.prototype.setAttribute = function(name, value) {
@@ -3809,7 +5711,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         Element.prototype.getAttribute = function(name) {
           var v = relayNativeGetAttr.call(this, name);
           try {
-            if (RELAY_URL_ATTR_NAMES[name]) return fromProxied(v);
+            if (RELAY_URL_ATTR_NAMES[name]) return (RELAY_NAV_ATTR_NAMES[name] && relayInNavEvent()) ? v : fromProxied(v);
           } catch (e) {}
           return v;
         };
@@ -3834,26 +5736,26 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       // other, so both need covering.
       try {
         var relayPropList = [
-          [window.HTMLAnchorElement, 'href'], [window.HTMLAreaElement, 'href'],
+          [window.HTMLAnchorElement, 'href', 1], [window.HTMLAreaElement, 'href', 1],
           [window.HTMLScriptElement, 'src'], [window.HTMLImageElement, 'src'],
           [window.HTMLLinkElement, 'href'], [window.HTMLIFrameElement, 'src'],
           [window.HTMLVideoElement, 'src'], [window.HTMLAudioElement, 'src'],
           [window.HTMLSourceElement, 'src'], [window.HTMLObjectElement, 'data'],
-          [window.HTMLFormElement, 'action']
+          [window.HTMLFormElement, 'action', 1]
         ];
         for (var relayPi = 0; relayPi < relayPropList.length; relayPi++) {
-          (function(ctor, prop) {
+          (function(ctor, prop, nav) {
             try {
               if (!ctor || !ctor.prototype) return;
               var d = Object.getOwnPropertyDescriptor(ctor.prototype, prop);
               if (!d || !d.get || !d.set) return;
               Object.defineProperty(ctor.prototype, prop, {
-                get: function() { return fromProxied(d.get.call(this)); },
+                get: function() { var pv = d.get.call(this); return (nav && relayInNavEvent()) ? pv : fromProxied(pv); },
                 set: function(v) { d.set.call(this, toProxied(String(v))); },
                 configurable: true
               });
             } catch (e) {}
-          })(relayPropList[relayPi][0], relayPropList[relayPi][1]);
+          })(relayPropList[relayPi][0], relayPropList[relayPi][1], relayPropList[relayPi][2]);
         }
       } catch (e) {}
 
@@ -3891,19 +5793,29 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       var RELAY_LOG_NO_LINK = RELAY_DEBUG;
       var __relayHist = [];
       if (RELAY_DEBUG) {
-        try { __relayHist = JSON.parse(sessionStorage.getItem('__relay_hist') || '[]'); } catch (e) { __relayHist = []; }
+        try { __relayHist = JSON.parse(relayNativeSession.getItem('__relay_hist') || '[]'); } catch (e) { __relayHist = []; }
       }
       function relayHistPush(entry) {
         try {
           __relayHist.unshift(entry);
           if (__relayHist.length > 60) __relayHist.length = 60;
-          sessionStorage.setItem('__relay_hist', JSON.stringify(__relayHist));
+          relayNativeSession.setItem('__relay_hist', JSON.stringify(__relayHist));
         } catch (e) {}
       }
       function relayRows() { return RELAY_DEBUG ? __relayHist : __relayFailures; }
       // Logs every history.pushState/replaceState call (original -> proxied).
       // Turn on to see exactly which URL page JS handed the router.
       var RELAY_LOG_NAV = RELAY_DEBUG;
+
+      // Ad and analytics URLs. In a game context their failures are expected (an
+      // ad blocker in the browser, a network that refuses them, an SDK probing
+      // for blockers) and would bury the failures that matter, so they are left
+      // out of the panel unless debug mode is on, and they are never retried.
+      var RELAY_AD_HOST = /^https?:\\/\\/([^\\/?#]*\\.)?(googlesyndication\\.com|doubleclick\\.net|googleadservices\\.com|googletagservices\\.com|googletagmanager\\.com|google-analytics\\.com|imasdk\\.googleapis\\.com|2mdn\\.net|adnxs\\.com|appnexus\\.com|amazon-adsystem\\.com|rubiconproject\\.com|pubmatic\\.com|openx\\.net|casalemedia\\.com|indexww\\.com|smartadserver\\.com|adsafeprotected\\.com|moatads\\.com|doubleverify\\.com|iasds01\\.com|scorecardresearch\\.com|hotjar\\.com|connect\\.facebook\\.net|media\\.net|a-mo\\.net|richaudience\\.com|unrulymedia\\.com|3lift\\.com|triplelift\\.com|ay\\.delivery|sonobi\\.com|33across\\.com|yellowblue\\.io|connectad\\.io|nexx360\\.io|ingage\\.tech|4dex\\.io|marphezis\\.com|presage\\.io|intentiq\\.com|fuseplatform\\.net|adform\\.net|improvedigital\\.com|onetag-sys\\.com|teads\\.tv|sharethrough\\.com|gumgum\\.com|yieldmo\\.com|taboola\\.com|outbrain\\.com|bidswitch\\.net|adsrvr\\.org|liveintent\\.com|id5-sync\\.com|bluekai\\.com|krxd\\.net|permutive\\.com|lijit\\.com|sovrn\\.com|adkernel\\.com|mgid\\.com|adsco\\.re|bat\\.bing\\.com|t\\.poki\\.io|an\\.yandex\\.ru|adfox\\.yandex\\.ru|adfox\\.ru|yandexadexchange\\.net|yabs\\.yandex\\.ru|adfstat\\.yandex\\.ru|criteo\\.(com|net)|mc\\.yandex\\.(ru|com))(\\/|\\?|#|:|$)/i;
+      var RELAY_AD_PATH = /\\/(ads|prebid)[\\/._-]/i;
+      function relayIsAdUrl(u) {
+        try { return RELAY_AD_HOST.test(u) || RELAY_AD_PATH.test(u); } catch (e) { return false; }
+      }
 
       // Single escape point for the debug panel: rows interpolate strings
       // that are page-controlled (fetch/XHR input URLs) or target-server-
@@ -3937,14 +5849,18 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
           'box-shadow:0 4px 16px rgba(0,0,0,.4);' +
           'font-family:ui-monospace,monospace;font-size:11px;';
         panel.innerHTML =
-          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;' +
+          '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' +
           'padding:6px 8px;background:#1a1a1a;border-bottom:1px solid #333;position:sticky;top:0;">' +
           '<span style="color:#ccc;">relay v0.13.0 \u2014 failed requests</span>' +
-          '<span style="display:flex;gap:10px;align-items:center;">' +
+          '<span style="display:flex;gap:6px 10px;align-items:center;flex-wrap:wrap;">' +
           '<button id="__relay_debug_ip" title="Show your IP and the IP sites see" style="background:none;border:1px solid #444;' +
           'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;">IP</button>' +
+          '<button id="__relay_debug_speed" title="Measure the speed of the relay" style="background:none;border:1px solid #444;' +
+          'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;">Speed</button>' +
           '<button id="__relay_debug_mode" title="Switch this site between original and real-path mode" style="background:none;border:1px solid #444;' +
           'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;">Mode</button>' +
+          '<button id="__relay_debug_frames" title="Show how this frame sees its parent" style="background:none;border:1px solid #444;' +
+          'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;">Frames</button>' +
           '<button id="__relay_debug_link" title="Copy a relay link to this page" style="background:none;border:1px solid #444;' +
           'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;">Link</button>' +
           '<button id="__relay_debug_copy" style="background:none;border:1px solid #444;' +
@@ -3983,6 +5899,24 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
             window.location.href = proxyOrigin + '/settings?site=' + encodeURIComponent(new URL(relayCurrentRealUrl()).hostname);
           } catch (x) {}
         });
+        document.getElementById('__relay_debug_frames').addEventListener('click', function(e) {
+          if (e.isTrusted === false) return;
+          try { relayFramesInfo = relayCollectFrames(); } catch (x) { relayFramesInfo = ['frames info unavailable']; }
+          relayRenderList();
+        });
+        document.getElementById('__relay_debug_speed').addEventListener('click', function(e) {
+          if (e.isTrusted === false) return;
+          relayOpenSpeed();
+        });
+        document.getElementById('__relay_debug_list').addEventListener('click', function(e) {
+          var t = e.target;
+          if (e.isTrusted === false || !t || typeof t.getAttribute !== 'function') return;
+          if (t.getAttribute('data-relay-hide') === 'ip') {
+            relayIpSeq++;
+            relayIpInfo = null;
+            relayRenderList();
+          }
+        });
         document.getElementById('__relay_debug_link').addEventListener('click', function() {
           var lbtn = document.getElementById('__relay_debug_link');
           function ldone(ok) { lbtn.textContent = ok ? 'Copied!' : 'Copy failed'; setTimeout(function() { lbtn.textContent = 'Link'; }, 1500); }
@@ -4010,16 +5944,45 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       // The IP check runs only when the person presses IP, and is never stored
       // (not in the log history, not in Copy).
       var relayIpInfo = null;
+      // "Frames": how this document sees its surroundings. Written for site locks
+      // ("can be played exclusively on ..."), which read exactly these values.
+      var relayFramesInfo = null;
+      function relayCollectFrames() {
+        var out = [];
+        out.push('this frame: ' + relayCurrentRealUrl());
+        out.push('is top window: ' + (window.top === window));
+        out.push('location.hostname: ' + location.hostname);
+        out.push('document.referrer: ' + (document.referrer || '(empty)'));
+        try { out.push('top hostname: ' + window.top.location.hostname); } catch (e) { out.push('top hostname: blocked (cross-origin)'); }
+        try { out.push('ancestorOrigins: ' + (Array.prototype.join.call(location.ancestorOrigins || [], ', ') || '(none)')); } catch (e) { out.push('ancestorOrigins: unavailable'); }
+        try {
+          var frs = document.querySelectorAll('iframe');
+          for (var i = 0; i < frs.length && i < 8; i++) {
+            var raw = relayNativeGetAttr.call(frs[i], 'src') || '(no src)';
+            out.push('iframe ' + (i + 1) + ': ' + raw);
+          }
+        } catch (e) {}
+        return out;
+      }
+      function relayFramesRows() {
+        if (!relayFramesInfo) return '';
+        var st = 'padding:6px 8px;border-bottom:1px solid #262626;color:#fc9;word-break:break-all;';
+        return relayFramesInfo.map(function(l) { return '<div style="' + st + '">' + relayEsc(l) + '</div>'; }).join('');
+      }
+      var relayIpSeq = 0;
       function relayLoadIps() {
+        var my = ++relayIpSeq;
         relayIpInfo = { loading: true };
         relayRenderList();
         var f = typeof origFetch === 'function' ? origFetch : window.fetch;
         f.call(window, proxyOrigin + '/__relay_ip', { cache: 'no-store', credentials: 'same-origin' }).then(function(r) {
           return r.json();
         }).then(function(d) {
+          if (my !== relayIpSeq) return;
           relayIpInfo = d || { error: true };
           relayRenderList();
         }, function() {
+          if (my !== relayIpSeq) return;
           relayIpInfo = { error: true };
           relayRenderList();
         });
@@ -4028,20 +5991,30 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         var d = relayIpInfo;
         if (!d) return '';
         var st = 'padding:6px 8px;border-bottom:1px solid #262626;color:#9ee;word-break:break-all;';
-        if (d.loading) return '<div style="' + st + '">checking IPs...</div>';
-        if (d.error || !d.you) return '<div style="' + st + '">IP check unavailable</div>';
-        var bits = [d.you.ip || 'unknown'];
-        if (d.you.country) bits.push(d.you.country);
-        if (d.you.asn) bits.push('AS' + d.you.asn);
-        return '<div style="' + st + '">you: ' + relayEsc(bits.join(' \u00b7 ')) + '</div>' +
-          '<div style="' + st + '">sites see: ' + relayEsc(d.relay ? d.relay.ip : 'unavailable') +
-          (d.colo ? ' \u00b7 via ' + relayEsc(d.colo) : '') + '</div>';
+        var hideBtn = '<button type="button" data-relay-hide="ip" title="Hide this" style="flex:0 0 auto;background:none;border:1px solid #444;' +
+          'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:2px 8px;">hide</button>';
+        var first = '';
+        var rest = '';
+        if (d.loading) {
+          first = 'checking IPs...';
+        } else if (d.error || !d.you) {
+          first = 'IP check unavailable';
+        } else {
+          var bits = [d.you.ip || 'unknown'];
+          if (d.you.country) bits.push(d.you.country);
+          if (d.you.asn) bits.push('AS' + d.you.asn);
+          first = 'you: ' + relayEsc(bits.join(' \u00b7 '));
+          rest = '<div style="' + st + '">sites see: ' + relayEsc(d.relay ? d.relay.ip : 'unavailable') +
+            (d.colo ? ' \u00b7 via ' + relayEsc(d.colo) : '') + '</div>';
+        }
+        return '<div style="' + st + 'display:flex;gap:8px;justify-content:space-between;align-items:flex-start;">' +
+          '<span style="min-width:0;">' + first + '</span>' + hideBtn + '</div>' + rest;
       }
       function relayRenderList() {
         try {
           var list = document.getElementById('__relay_debug_list');
           if (!list) return;
-          list.innerHTML = relayIpRows() + '<div style="padding:6px 8px;border-bottom:1px solid #262626;color:#8fb4ff;' +
+          list.innerHTML = relayIpRows() + relayFramesRows() + '<div style="padding:6px 8px;border-bottom:1px solid #262626;color:#8fb4ff;' +
             'word-break:break-all;">page: ' + relayEsc(relayCurrentRealUrl()) + '</div>' + relayRows().map(function(r) {
             return '<div style="padding:6px 8px;border-bottom:1px solid #262626;color:#eee;' +
               'word-break:break-all;">' + (r.t ? '<span style="color:#789;">' + relayEsc(r.t) + '</span> ' : '') +
@@ -4052,12 +6025,285 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         } catch (e) {}
       }
 
+      // --- Speed popup (the Speed button of the relay panel) ---------------
+      // A quick test using the same endpoints as the /speedtest page: ping, then Netflix
+      // (Fast.com) servers read directly from the browser (your own line) and through the
+      // relay (the proxy path), then an upload to the Worker. Rates are shown as Mbit/s or
+      // Gbit/s. It uses the page's ORIGINAL fetch, so the patched fetch never rewrites
+      // these requests. Promise chains, no async syntax: a browser that cannot parse one
+      // syntax error here must never lose the rest of the script. Every stage has a stall
+      // guard and shows why it failed. The popup is draggable by its title bar.
+      var relaySpeedBusy = false;
+      var relaySpeedStop = false;
+      var relaySpeedCur = null;
+      function relayRate(m) {
+        if (m == null || !isFinite(m)) return 'n/a';
+        if (m >= 1000) return (m / 1000).toFixed(2) + ' Gbit/s';
+        return (m < 10 ? m.toFixed(2) : m.toFixed(1)) + ' Mbit/s';
+      }
+      function relayRateBoth(m) {
+        if (m == null || !isFinite(m)) return 'n/a';
+        var mb = m / 8;
+        return relayRate(m) + ' (' + (mb >= 100 ? Math.round(mb) : mb.toFixed(1)) + ' MB/s)';
+      }
+      function relaySpeedFetch() { return typeof origFetch === 'function' ? origFetch : window.fetch; }
+      function relaySpeedSet(lines) {
+        var b = document.getElementById('__relay_speed_body');
+        if (!b) return;
+        b.innerHTML = lines.map(function(l) {
+          return '<div style="padding:5px 0;border-bottom:1px solid #262626;word-break:break-word;">' + l + '</div>';
+        }).join('');
+      }
+      function relayStageCtl(ms) {
+        var ac = typeof AbortController === 'function' ? new AbortController() : null;
+        relaySpeedCur = ac;
+        var timer = setTimeout(function() { if (ac) ac.abort(); }, ms + 2500);
+        return { signal: ac ? ac.signal : undefined, done: function() { clearTimeout(timer); } };
+      }
+      function relayPing(n) {
+        var f = relaySpeedFetch();
+        var times = [];
+        var i = 0;
+        function next() {
+          if (i >= n || relaySpeedStop) return Promise.resolve(times);
+          var t = performance.now();
+          i++;
+          return f.call(window, proxyOrigin + '/__relay_speed/ping?r=' + Math.random(), { cache: 'no-store', credentials: 'same-origin' }).then(function(r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+          }).then(function() {
+            if (i > 1) times.push(performance.now() - t);
+            return next();
+          });
+        }
+        return next();
+      }
+      function relayFastTargets() {
+        var f = relaySpeedFetch();
+        return f.call(window, proxyOrigin + '/__relay_speed/fast', { cache: 'no-store', credentials: 'same-origin' }).then(function(r) {
+          return r.json().then(function(j) { return { r: r, j: j }; }, function() { return { r: r, j: null }; });
+        }).then(function(x) {
+          if (!x.j || !x.j.ok || !x.j.targets || !x.j.targets.length) throw new Error((x.j && x.j.error) || ('HTTP ' + x.r.status));
+          return x.j.targets.map(function(t) { return t.url; });
+        });
+      }
+      function relayTimedDown(streams, ms, maxBytes, mk, direct) {
+        var f = relaySpeedFetch();
+        var ctl = relayStageCtl(ms);
+        var t0 = performance.now();
+        var end = t0 + ms;
+        var total = 0;
+        var mark = null;
+        var fails = 0;
+        var lastErr = '';
+        var init = direct ? { cache: 'no-store', credentials: 'omit', mode: 'cors', signal: ctl.signal } : { cache: 'no-store', credentials: 'same-origin', signal: ctl.signal };
+        function one() {
+          if (performance.now() >= end || total >= maxBytes || fails >= 3 || relaySpeedStop) return Promise.resolve();
+          return f.call(window, mk(), init).then(function(r) {
+            if (!r.ok || !r.body) { fails++; lastErr = 'HTTP ' + r.status; return one(); }
+            var reader = r.body.getReader();
+            function pump() {
+              return reader.read().then(function(c) {
+                if (c.done) return one();
+                total += c.value.length;
+                var n = performance.now();
+                if (!mark && n - t0 >= 500) mark = [n, total];
+                if (n >= end || total >= maxBytes || relaySpeedStop) {
+                  try { reader.cancel(); } catch (e) {}
+                  return;
+                }
+                return pump();
+              });
+            }
+            return pump();
+          }).catch(function(e) {
+            fails++;
+            lastErr = (e && e.message) || 'network error';
+            return one();
+          });
+        }
+        var list = [];
+        for (var i = 0; i < streams; i++) list.push(one());
+        return Promise.all(list).then(function() {
+          ctl.done();
+          var base = mark || [t0, 0];
+          var dt = (performance.now() - base[0]) / 1000;
+          return { rate: dt > 0.15 && total > base[1] ? (total - base[1]) * 8 / dt / 1e6 : null, bytes: total, fails: fails, err: lastErr };
+        });
+      }
+      function relayTimedUp(streams, ms, maxBytes) {
+        var f = relaySpeedFetch();
+        var ctl = relayStageCtl(ms);
+        var buf = new Uint8Array(4194304);
+        for (var k = 0; k < buf.length; k += 65536) crypto.getRandomValues(buf.subarray(k, k + 65536));
+        var t0 = performance.now();
+        var end = t0 + ms;
+        var done = 0;
+        var lastDone = t0;
+        var fails = 0;
+        var lastErr = '';
+        function one(size) {
+          if (performance.now() >= end || done >= maxBytes || fails >= 3 || relaySpeedStop) return Promise.resolve();
+          var s0 = performance.now();
+          return f.call(window, proxyOrigin + '/__relay_speed/up', { method: 'POST', body: buf.subarray(0, size), headers: { 'Content-Type': 'application/octet-stream' }, cache: 'no-store', credentials: 'same-origin', signal: ctl.signal }).then(function(r) {
+            if (!r.ok) throw new Error('HTTP ' + r.status);
+            return r.json();
+          }).then(function(j) {
+            var got = (j && j.bytes) || size;
+            var n = performance.now();
+            done += got;
+            lastDone = n;
+            return one(Math.max(262144, Math.min(4194304, Math.round(got / (Math.max(n - s0, 1) / 1000) * 0.5))));
+          }).catch(function(e) {
+            fails++;
+            lastErr = (e && e.message) || 'network error';
+            return one(size);
+          });
+        }
+        var list = [];
+        for (var i = 0; i < streams; i++) list.push(one(524288));
+        return Promise.all(list).then(function() {
+          ctl.done();
+          var dt = (lastDone - t0) / 1000;
+          return { rate: dt > 0.15 && done ? done * 8 / dt / 1e6 : null, bytes: done, fails: fails, err: lastErr };
+        });
+      }
+      function relaySpeedRun() {
+        if (relaySpeedBusy) return;
+        relaySpeedBusy = true;
+        relaySpeedStop = false;
+        var out = [];
+        var warn = function(t) { return '<span style="color:#ff8a63;">' + t + '</span>'; };
+        var wait = function(t) { return '<span style="color:#9ee;">' + t + '</span>'; };
+        function show(extra) { relaySpeedSet(extra ? out.concat([extra]) : out); }
+        function fmt(label, d) {
+          if (d.rate != null) return label + ': <b>' + relayRateBoth(d.rate) + '</b>' + (d.fails ? ' ' + warn('(' + d.fails + ' failed)') : '');
+          return label + ': ' + warn('failed' + (d.err ? ' (' + relayEsc(d.err) + ')' : ' (no data came back)'));
+        }
+        var urls = null;
+        show(wait('measuring ping...'));
+        relayPing(7).then(function(times) {
+          if (relaySpeedStop) return null;
+          times.sort(function(a, b) { return a - b; });
+          var med = times.length ? times[Math.floor(times.length / 2)] : null;
+          out.push('ping: <b>' + (med == null ? 'n/a' : Math.round(med) + ' ms') + '</b>' + (times.length ? ' (best ' + Math.round(times[0]) + ' ms)' : ''));
+          show(wait('finding Fast.com servers...'));
+          return relayFastTargets().then(function(u) { urls = u; }, function(e) {
+            out.push('Fast.com servers: ' + warn('unavailable (' + relayEsc((e && e.message) || 'unknown') + ')'));
+          });
+        }).then(function() {
+          if (relaySpeedStop) return null;
+          if (!urls) {
+            show(wait('measuring download (3 s)...'));
+            return relayTimedDown(4, 3000, 157286400, function() { return proxyOrigin + '/__relay_speed/down?bytes=8388608&r=' + Math.random(); }, false).then(function(d) {
+              out.push(fmt('download (relay to you)', d));
+            });
+          }
+          var n = 0;
+          var next = function() { return urls[n++ % urls.length]; };
+          show(wait('your line, direct (3 s)...'));
+          return relayTimedDown(4, 3000, 157286400, next, true).then(function(d) {
+            out.push(fmt('your line (direct)', d));
+            if (relaySpeedStop) return null;
+            show(wait('through the relay (3 s)...'));
+            return relayTimedDown(4, 3000, 157286400, function() { return proxyOrigin + '/' + next(); }, false).then(function(r) {
+              out.push(fmt('through the relay', r));
+              if (d.rate && r.rate) out.push('the relay delivers <b>' + Math.round(r.rate / d.rate * 100) + '%</b> of your line speed');
+            });
+          });
+        }).then(function() {
+          if (relaySpeedStop) return null;
+          show(wait('measuring upload (3 s)...'));
+          return relayTimedUp(2, 3000, 52428800);
+        }).then(function(u) {
+          if (u) out.push(fmt('upload (to the relay)', u));
+          show('');
+        }).catch(function(err) {
+          out.push(warn('test failed: ' + relayEsc(err && err.message ? err.message : 'blocked')));
+          show('');
+        }).then(function() { relaySpeedBusy = false; });
+      }
+      function relayMakeDraggable(pop, handle) {
+        var sx = 0, sy = 0, ox = 0, oy = 0, dragging = false;
+        handle.style.cursor = 'move';
+        handle.style.touchAction = 'none';
+        handle.style.userSelect = 'none';
+        handle.style.webkitUserSelect = 'none';
+        handle.addEventListener('pointerdown', function(e) {
+          if (e.target && e.target.tagName === 'BUTTON') return;
+          var r = pop.getBoundingClientRect();
+          pop.style.transform = 'none';
+          pop.style.left = r.left + 'px';
+          pop.style.top = r.top + 'px';
+          dragging = true;
+          sx = e.clientX;
+          sy = e.clientY;
+          ox = r.left;
+          oy = r.top;
+          try { handle.setPointerCapture(e.pointerId); } catch (x) {}
+          e.preventDefault();
+        });
+        handle.addEventListener('pointermove', function(e) {
+          if (!dragging) return;
+          var nx = Math.max(0, Math.min(window.innerWidth - pop.offsetWidth, ox + e.clientX - sx));
+          var ny = Math.max(0, Math.min(window.innerHeight - 40, oy + e.clientY - sy));
+          pop.style.left = nx + 'px';
+          pop.style.top = ny + 'px';
+        });
+        function end() { dragging = false; }
+        handle.addEventListener('pointerup', end);
+        handle.addEventListener('pointercancel', end);
+      }
+      function relayOpenSpeed() {
+        var pop = document.getElementById('__relay_speed_pop');
+        if (!pop) {
+          var bcss = 'background:none;border:1px solid #444;color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;';
+          pop = document.createElement('div');
+          pop.id = '__relay_speed_pop';
+          pop.style.cssText = 'position:fixed;top:50%;left:50%;transform:translate(-50%,-50%);z-index:2147483647;' +
+            'background:#111;border:1px solid #333;border-radius:8px;width:300px;max-width:calc(100vw - 24px);' +
+            'max-height:80vh;overflow:auto;box-shadow:0 8px 28px rgba(0,0,0,.55);color:#eee;' +
+            'font-family:ui-monospace,monospace;font-size:12px;';
+          pop.innerHTML = '<div id="__relay_speed_head" style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' +
+            'padding:8px 10px;background:#1a1a1a;border-bottom:1px solid #333;">' +
+            '<span style="color:#ccc;">relay speed (drag me)</span><span style="display:flex;gap:6px;">' +
+            '<button type="button" id="__relay_speed_run" style="' + bcss + '">Run again</button>' +
+            '<button type="button" id="__relay_speed_full" style="' + bcss + '">Full test</button>' +
+            '<button type="button" id="__relay_speed_close" style="background:none;border:0;color:#888;cursor:pointer;font-size:14px;line-height:1;">\u00d7</button>' +
+            '</span></div><div id="__relay_speed_body" style="padding:6px 10px 10px;line-height:1.5;"></div>';
+          (document.body || document.documentElement).appendChild(pop);
+          pop.addEventListener('click', function(e) { e.stopPropagation(); });
+          relayMakeDraggable(pop, document.getElementById('__relay_speed_head'));
+          document.getElementById('__relay_speed_run').addEventListener('click', function(e) {
+            if (e.isTrusted !== false) relaySpeedRun();
+          });
+          document.getElementById('__relay_speed_full').addEventListener('click', function(e) {
+            if (e.isTrusted === false) return;
+            // A new tab, with ?from=panel: the server then knows this is the relay's own
+            // page and not the proxied site's own /speedtest (a bare /speedtest asked for
+            // from a proxied page, in either browsing mode, is repaired into the site).
+            var u = proxyOrigin + '/speedtest?from=panel';
+            var w = null;
+            try { if (typeof origWindowOpen === 'function') w = origWindowOpen.call(window, u, '_blank'); } catch (x) {}
+            if (!w) window.location.href = u;
+          });
+          document.getElementById('__relay_speed_close').addEventListener('click', function() {
+            relaySpeedStop = true;
+            try { if (relaySpeedCur) relaySpeedCur.abort(); } catch (x) {}
+            pop.style.display = 'none';
+          });
+        }
+        pop.style.display = 'block';
+        relaySpeedRun();
+      }
+
       function relayLogFailure(method, realUrl, status, note) {
         try {
           // Cloudflare edge instrumentation on the target (RUM beacons like
           // POST /cdn-cgi/rum) 404s through the relay by design — it is
           // never a site defect, only log noise.
           if (typeof realUrl === 'string' && realUrl.indexOf('/cdn-cgi/') !== -1) return;
+          if (relayGame && !RELAY_DEBUG && typeof realUrl === 'string' && relayIsAdUrl(realUrl)) return;
           if (!note && typeof realUrl === 'string' && relayIsCaptchaUrl(realUrl)) note = 'captcha provider: may not complete through the relay';
           // In a game context the button would sit on top of the game's own UI
           // (and refused ad requests would raise it on every load), so it is not
@@ -4172,6 +6418,38 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       // objects, and Request objects.
       try {
         var origFetch = window.fetch;
+        // Game context only: a GET that fails with a network error or a transient
+        // 5xx / Cloudflare edge status is tried again (up to two more times, after
+        // 0.4 s and 1.2 s). A game that cannot load one asset usually stops.
+        var RELAY_RETRY_STATUS = { 502: 1, 503: 1, 504: 1, 520: 1, 521: 1, 522: 1, 523: 1, 524: 1 };
+        var relayFetchRetry = function(self, p, init, method) {
+          var attempt = 0;
+          var m = String(method || 'GET').toUpperCase();
+          var sig = (init && init.signal) || (p && typeof p === 'object' && p.signal) || null;
+          var ustr = '';
+          try { ustr = fromProxied(typeof p === 'string' ? p : ((p && p.url) || '')); } catch (e) {}
+          var can = function() {
+            if (!relayGame || attempt >= 2) return false;
+            if (relayIsAdUrl(ustr)) return false;
+            if (m !== 'GET' && m !== 'HEAD') return false;
+            if (sig && sig.aborted) return false;
+            return true;
+          };
+          var wait = function() {
+            attempt++;
+            return new Promise(function(r) { setTimeout(r, attempt === 1 ? 400 : 1200); });
+          };
+          var go = function() {
+            return origFetch.call(self, p, init).then(function(res) {
+              if (RELAY_RETRY_STATUS[res.status] && can()) return wait().then(go);
+              return res;
+            }, function(err) {
+              if (can() && !(err && err.name === 'AbortError')) return wait().then(go);
+              throw err;
+            });
+          };
+          return go();
+        };
         window.fetch = function(input, init) {
           var self = this;
           var method = (init && init.method) || (input && input.method) || 'GET';
@@ -4207,9 +6485,9 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
                 delete relayRestInit.credentials;
                 delete relayRestInit.redirect;
               } catch (e) { relayRestInit = null; }
-              if (relayRestInit) return origFetch.call(self, p, relayRestInit);
+              if (relayRestInit) return relayFetchRetry(self, p, relayRestInit, method);
             }
-            return origFetch.call(self, p, init);
+            return relayFetchRetry(self, p, init, method);
           }).then(function(res) {
             if (!res.ok) {
               if (RELAY_DEBUG) {
@@ -4341,6 +6619,12 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
               proxied = url;
               realTarget = url;
             }
+            // Tell the Worker which real page opens the socket (a handshake has no
+            // Referer); it becomes the Origin of the upstream handshake.
+            try {
+              var wsPageOrigin = new URL(realBase()).origin;
+              proxied = proxied + (proxied.indexOf('?') === -1 ? '?' : '&') + '__relay_po=' + encodeURIComponent(wsPageOrigin);
+            } catch (e) {}
             var sock = protocols !== undefined
               ? new OrigWebSocket(proxied, protocols)
               : new OrigWebSocket(proxied);
@@ -4355,6 +6639,17 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
                 relayLogFailure('WS', realTarget, e.code, e.reason || 'closed unexpectedly');
               }
             });
+            // Debug mode: how long the socket lived and how much it carried, which is
+            // what separates "never connected" from "dropped after a minute".
+            if (RELAY_DEBUG) {
+              var wsT0 = Date.now();
+              var wsCount = 0;
+              sock.addEventListener('open', function() { relayLogFailure('WS', realTarget, 'OPEN', 'connected'); });
+              sock.addEventListener('message', function() { wsCount++; });
+              sock.addEventListener('close', function(e) {
+                relayLogFailure('WS', realTarget, 'CLOSE ' + e.code, Math.round((Date.now() - wsT0) / 1000) + ' s, ' + wsCount + ' messages' + (e.reason ? ', ' + e.reason : ''));
+              });
+            }
             return sock;
           };
           PatchedWebSocket.prototype = OrigWebSocket.prototype;
@@ -4363,6 +6658,29 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
           PatchedWebSocket.CLOSING = OrigWebSocket.CLOSING;
           PatchedWebSocket.CLOSED = OrigWebSocket.CLOSED;
           window.WebSocket = PatchedWebSocket;
+        }
+      } catch (e) {}
+
+      // WebRTC leaks the visitor's real address (host and server-reflexive ICE
+      // candidates), which no header handling can hide. With protection on, every
+      // RTCPeerConnection is created with iceTransportPolicy 'relay': only
+      // candidates through a TURN server are used, so a connection either goes via
+      // a relay server or does not form.
+      try {
+        if (relayRtc) {
+          ['RTCPeerConnection', 'webkitRTCPeerConnection'].forEach(function(name) {
+            var OrigRtc = window[name];
+            if (typeof OrigRtc !== 'function') return;
+            var PatchedRtc = function(cfg, constraints) {
+              var c = {};
+              try { c = Object.assign({}, cfg || {}); } catch (e) {}
+              c.iceTransportPolicy = 'relay';
+              return constraints !== undefined ? new OrigRtc(c, constraints) : new OrigRtc(c);
+            };
+            PatchedRtc.prototype = OrigRtc.prototype;
+            if (OrigRtc.generateCertificate) PatchedRtc.generateCertificate = OrigRtc.generateCertificate;
+            window[name] = PatchedRtc;
+          });
         }
       } catch (e) {}
 
@@ -4425,7 +6743,15 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
           Object.defineProperty(Document.prototype, 'referrer', {
             get: function() {
               var rr = relayRefDesc.get.call(this);
-              try { return fromProxied(rr); } catch (e) { return rr; }
+              try {
+                var ur = fromProxied(rr);
+                if (ur !== rr) return ur;
+                // A frame on the relay's second hostname is referred by a page on
+                // the main one: "<other relay host>/https://real.site/...".
+                var mm = /^https?:\\/\\/([^\\/]+)\\/(https?:\\/\\/.+)$/i.exec(rr);
+                if (mm && mm[1].split('.').slice(-2).join('.') === location.hostname.split('.').slice(-2).join('.')) return mm[2];
+                return rr;
+              } catch (e) { return rr; }
             },
             configurable: true,
             enumerable: relayRefDesc.enumerable
@@ -4535,7 +6861,30 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
             get: function() {
               var o = relayMeDesc.get.call(this);
               try {
-                if (o !== proxyOrigin) return o;
+                if (o !== proxyOrigin) {
+                  // A message from a page or frame on the relay's OTHER hostname (see
+                  // Game frames in Settings): the sender's real origin comes from the
+                  // iframe that holds it, or from our own referrer when the sender is
+                  // the page that embeds us.
+                  try {
+                    var s0 = this.source;
+                    if (s0 && s0 !== window) {
+                      var frs0 = document.querySelectorAll('iframe');
+                      for (var f0 = 0; f0 < frs0.length; f0++) {
+                        if (frs0[f0].contentWindow === s0) {
+                          var m0 = /^https?:\\/\\/[^\\/]+\\/(https?:\\/\\/[^\\/]+)/i.exec(relayNativeGetAttr.call(frs0[f0], 'src') || '');
+                          if (m0) return new URL(m0[1]).origin;
+                        }
+                      }
+                    }
+                    if (relayRefDesc && relayRefDesc.get) {
+                      var r0 = relayRefDesc.get.call(document) || '';
+                      var m1 = /^https?:\\/\\/[^\\/]+\\/(https?:\\/\\/[^\\/]+)/i.exec(r0);
+                      if (m1 && r0.indexOf(o + '/') === 0) return new URL(m1[1]).origin;
+                    }
+                  } catch (e0) {}
+                  return o;
+                }
                 var src = this.source;
                 if (!src || src === window) return o;
                 var b = src.document && src.document.baseURI;
@@ -4614,6 +6963,56 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
           }
           return origReplaceState.call(this, state, title, url);
         };
+      } catch (e) {}
+
+      // Navigation guard. Page code that sets location.href / location.assign /
+      // location.replace to an ADDRESS ON THE REAL SITE ("go to the canonical
+      // domain", "this game must run on crazygames.com", an SDK sending the top
+      // window home) leaves the relay, and a page script cannot intercept an
+      // assignment to location. The Navigation API (Chromium) can: it fires a
+      // cancelable "navigate" event for every navigation of this window, also
+      // when another frame (a game's iframe) starts it. A navigation to a
+      // different http(s) origin is cancelled and redone through the relay. Two
+      // things stop it from fighting a page: a redirect to the very page already
+      // open is only cancelled (a redirect loop of a site that dislikes the relay's
+      // hostname would otherwise reload forever), and more than four guarded
+      // navigations in ten seconds (counted per tab) are cancelled without being
+      // redone. Browsers without the API keep the old behaviour. Form posts are
+      // left alone (the server rewrites their action).
+      try {
+        if (window.navigation && typeof window.navigation.addEventListener === 'function') {
+          var relayGuardCount = function() {
+            var now = Date.now();
+            var list = [];
+            try { list = JSON.parse(relayNativeSession.getItem('__relay_ng') || '[]'); } catch (x) { list = []; }
+            list = list.filter(function(t) { return now - t < 10000; });
+            list.push(now);
+            try { relayNativeSession.setItem('__relay_ng', JSON.stringify(list)); } catch (x) {}
+            return list.length;
+          };
+          window.navigation.addEventListener('navigate', function(e) {
+            try {
+              if (!e.cancelable || e.hashChange || e.formData) return;
+              if (typeof e.downloadRequest === 'string') return;
+              var dest = new URL(e.destination.url);
+              if (!/^https?:$/.test(dest.protocol) || dest.origin === location.origin) return;
+              // The relay's own other hostname (game frames live on their own
+              // origin, see Game frames in Settings) is not an escape.
+              if (dest.hostname.split('.').slice(-2).join('.') === location.hostname.split('.').slice(-2).join('.')) return;
+              e.preventDefault();
+              var samePage = false;
+              try { samePage = new URL(relayCurrentRealUrl()).href.split('#')[0] === dest.href.split('#')[0]; } catch (x) {}
+              if (samePage || relayGuardCount() > 4) {
+                if (RELAY_DEBUG) relayLogFailure('NAVGUARD', dest.href, 'CANCELLED', samePage ? 'redirect to this same page' : 'navigation loop');
+                return;
+              }
+              var target = toProxied(dest.href);
+              if (!target || target === dest.href) return;
+              if (RELAY_DEBUG) relayLogFailure('NAVGUARD', dest.href, 'REDIRECT', '-> ' + target);
+              setTimeout(function() { window.location.href = target; }, 0);
+            } catch (x) {}
+          });
+        }
       } catch (e) {}
 
       // Back/forward navigation between pushState entries restores the URL
@@ -4721,8 +7120,9 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         setTimeout(relaySweepWhenIdle, 8000);
       }
 
-      if (typeof MutationObserver === 'function') {
-        var relayObserver = new MutationObserver(function(mutations) {
+      var relayObserver = null;
+      if (typeof MutationObserver === 'function' && !relayLean) {
+        relayObserver = new MutationObserver(function(mutations) {
           var added = [];
           for (var i = 0; i < mutations.length; i++) {
             var addedNodes = mutations[i].addedNodes;
@@ -4744,6 +7144,17 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
           }
         });
         relayObserver.observe(document.documentElement, { childList: true, subtree: true });
+      }
+      // A game page the list did not know: a canvas and almost no links means the
+      // DOM watcher has nothing to repair and only costs frame time.
+      if (relayGame && !relayLean) {
+        window.addEventListener('load', function() {
+          try {
+            if (relayObserver && document.querySelector('canvas') && document.querySelectorAll('a[href]').length < 5) {
+              relayObserver.disconnect();
+            }
+          } catch (e) {}
+        });
       }
 
       // Link click interception. Capture phase: must run BEFORE the page's
@@ -4776,7 +7187,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         // panel press logged itself.
         try {
           if (e.target && e.target.closest &&
-              (e.target.closest('#__relay_debug_toggle') || e.target.closest('#__relay_debug_panel'))) {
+              (e.target.closest('#__relay_debug_toggle') || e.target.closest('#__relay_debug_panel') || e.target.closest('#__relay_speed_pop'))) {
             return;
           }
         } catch (err) {}
