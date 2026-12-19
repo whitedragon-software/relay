@@ -23,6 +23,8 @@ is not proof of a relay fault: compare it with the same site opened directly.
 - [ ] 0.5 `RELAY/https://127.0.0.1/`, `/https://localhost/` and `/https://169.254.169.254/` each show "Address not allowed" (403).
 - [ ] 0.6 Settings opens; Light/Dark switch the theme and it survives a reload.
 - [ ] 0.7 Settings → **Check my IP**: nothing before the press; then *you* and *sites see* differ.
+- [ ] 0.8 **IP hide:** Settings → **Check my IP** shows the lines with a small **hide** at the end of the first line. **hide** removes them; **Check my IP** again shows fresh ones; pressing **hide** while it still says "checking…" and waiting: the late answer does not bring the lines back.
+- [ ] 0.9 **Settings layout:** in a full-screen desktop window every row (browsing mode, the four privacy switches, cookie jar, game frames) keeps its text on normal lines with the button beside it, never one letter per line; on a narrow phone the button moves below the text; the IP box lines wrap instead of breaking letter by letter.
 
 ## 1. Ordinary sites
 
@@ -46,6 +48,14 @@ is not proof of a relay fault: compare it with the same site opened directly.
 - [ ] 2.8 `POST` safety: open DevTools on another site and run `fetch('RELAY/settings',{method:'POST',body:'action=debug_on',headers:{'Content-Type':'application/x-www-form-urlencoded'}})`: the relay answers 403 (cross-site refused).
 - [ ] 2.9 In DevTools → Network, any proxied page response has **no** `Strict-Transport-Security`, `Content-Security-Policy` or `X-Frame-Options`; Settings has `frame-ancestors 'self'`.
 - [ ] 2.10 `RELAY/https://httpbin.org/response-headers?Strict-Transport-Security=max-age=1` : the response headers contain no `Strict-Transport-Security`.
+- [ ] 2.11 **Speed test page:** Settings → **Speed test** opens `/speedtest`. **Run test** shows, in Transfer, a headline "Download … Upload …" and rows in Mbit/s (Gbit/s above 1000, with MB/s in brackets); the best-second rows are at least the sustained rows; **Stop** ends a run with "Stopped."; **Copy results** pastes a report that includes the rates.
+- [ ] 2.12 **Data limit:** set 100 MB and run: each stage's "Data moved" stays near that (a few MB over is in-flight data); 500 MB is the default.
+- [ ] 2.13 **Proxied file:** the default Cloudflare file gives a rate under "Through the relay: a real file"; emptying the field skips the section; a nonsense address shows "Nothing came down (HTTP …)" rather than hanging; the "Failed requests" row appears only when something failed.
+- [ ] 2.14 **Sites and WebSocket:** the three default sites each show direct / via relay / Worker times and an overhead; with a `wss://` echo address the WebSocket section also shows the bridge round trip; the verdict at the end mentions the through-the-proxy rate.
+- [ ] 2.15 **Cross-site refusal:** from the console of another site run `fetch('RELAY/__relay_speed/down?bytes=100',{mode:'no-cors'})` and look at Network: the relay answers 403. With a password set and signed out, `/speedtest` redirects to `/login`.
+- [ ] 2.16 **Panel Speed popup:** debug bar on; on any proxied page open `relay` → **Speed**: a popup in the middle of the page shows ping, then download, then upload in Mbit/s or Gbit/s; **Run again** repeats; **Full test** opens `/speedtest`; **×** closes it and, pressed mid-run, stops the run (no more requests in Network); opening it again works. Clicks in the popup do nothing to the page behind it.
+- [ ] 2.17 **Panel IP hide:** `relay` → **IP** shows the lines with **hide** at the end of the first; **hide** removes them; **IP** again shows them; **Copy** never contains an IP.
+- [ ] 2.18 **Bad cookie:** with a password set, in DevTools set a cookie `__relay_pwd` with the value `%E0%A4%A` on the relay's origin and reload: you are sent to `/login`, not to an error page.
 
 ## 3. Search engines
 
