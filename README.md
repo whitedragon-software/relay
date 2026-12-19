@@ -125,6 +125,8 @@ form post that redirects back with a short confirmation.
   off after 24 hours (the same cookie `/__relay_debug` sets).
 - **Your IP** — a **Check my IP** button; see below. The section is absent when
   `IP_WIDGET` is `false`.
+- **Speed test** — a link to `/speedtest`, which measures the relay hop by hop in
+  Mbit/s and Gbit/s; see *Speed test* below.
 - **Cookie jar** — the sites that have cookies in this browser, with the number
   of cookies, a **Clear** button per site, **Clear all cookies**, and a link to
   `/cookies` (the names-only list).
@@ -173,6 +175,45 @@ they only see the Worker's address. See the privacy notes under *Limitations*,
 and set `IP_WIDGET` to `false` to remove the section, the panel's **IP** button
 and the `/__relay_ip` endpoint.
 
+**Hiding the IP lines.** Each IP readout — Settings → **Your IP** and the panel's **IP**
+button — has a small **hide** button at the end of its first line. Pressing **Check my
+IP** (or **IP**) again refreshes the lines; **hide** removes them. A reply that arrives
+after you pressed **hide** is discarded, so a slow lookup cannot bring a hidden readout
+back.
+
+**Speed test** (`/speedtest`, from Settings → **Speed test**). It measures the relay one
+hop at a time, so a slow number can be pinned to a hop instead of guessed at, and it
+reports **real rates**: Mbit/s, switching to Gbit/s above 1000, with MB/s in brackets.
+
+- *Latency*: twelve round trips to the Worker (the first, which includes connecting, is
+  reported separately), the Cloudflare data center serving you, your network, HTTP
+  version, best / typical / worst and jitter.
+- *Download and upload*: time-boxed rather than one fixed-size file. One connection for
+  3 s, six connections for 5 s, four upload connections for 4 s; the first part of each
+  stage is skipped as ramp-up and the rest is divided by the time it took, giving a
+  sustained rate and the best single second. The headline at the top of the section is
+  the best download and the upload.
+- *Proxied file*: a big file pulled **through the relay** — site → Worker → you — on one
+  and on four connections. This is the whole proxy path, not just you ↔ Worker. The
+  default is `https://speed.cloudflare.com/__down?bytes=25000000`; put any large
+  file's address in the field, or empty it to skip the stage.
+- *Sites*: up to six addresses, each timed directly from your browser, through the
+  relay and from the Worker (median of three), with the relay's overhead.
+- *WebSocket*: a round-trip echo in the Worker, optionally also through the relay's
+  bridge to a `wss://` echo server: connect time, round trip, jitter, lost messages —
+  what a multiplayer game feels.
+- A plain-language verdict at the end, and **Copy results** for a paste-able report.
+
+A **Data limit per stage** (100 MB, 500 MB, 2 GB or 8 GB; default 500 MB) bounds every
+download, upload and proxied-file stage, so a Gbit/s line cannot move more than that per
+stage; with the default limits the whole test moves roughly as much data as your
+connection carries in fifteen seconds, up to those caps. Nothing is stored. The endpoints
+(`/__relay_speed/ping`, `down`, `up`, `fetch`, `ws`) sit behind the password gate and
+refuse a request that declares itself cross-site (`Sec-Fetch-Site` or `Origin`), so a page
+on another site cannot make the relay stream megabytes at you; `fetch` refuses private
+and local targets like the rest of the relay. `down` serves at most 50 MB per request,
+`up` counts and drops at most 64 MB per request and `fetch` reads at most 8 MB.
+
 **Logging in:** sites you sign into stay signed in — see *Cookie jar* below.
 Use a throwaway account to try it: your password passes through your Worker and
 Cloudflare on its way to the site, and nothing here is safe for an account you
@@ -201,6 +242,17 @@ that matter — debug mode shows them again. The panel exists on a page after it
 first failure, on real-path sites, and from page load when the debug bar is on.
 On game sites it is not created after a failure at all (it would sit on top of
 the game), only when the debug bar is on.
+
+**Speed button in the panel.** **Speed** in the diagnostic panel (the `relay` button's
+popup) opens a small popup in the middle of the page and runs a quick test: seven ping
+round trips (the first is skipped), 3 s of download over four connections (stops at
+150 MB), 3 s of upload over two (stops at 50 MB). It shows ping, download and upload as
+Mbit/s or Gbit/s with MB/s in brackets, and has **Run again**, **Full test** (opens
+`/speedtest`) and **×** (closes it and stops a run in progress). It uses the page's
+original `fetch` against the relay's own address, so the patched `fetch` never rewrites
+those requests, and a failure (for example an HTTP 403 from the cross-site refusal)
+is shown in the popup as "test failed". On game sites the panel button exists only
+when the debug bar is on.
 
 **Debug mode:** turn it on in Settings → **Debug bar**, or visit
 `https://relay.<username>.workers.dev/__relay_debug` (`?on=0` turns it off), for
@@ -232,6 +284,8 @@ their own.
 | `/` | Homepage. |
 | `/settings` | Settings page and its form posts. `?site=<host>` opens it with that site filled in (the panel's **Mode** button); `?note=` carries the confirmation after a change. |
 | `/cookies` | Cookie manager (names only); POST clears one site or all. |
+| `/speedtest` | Speed test page (behind the password gate). |
+| `/__relay_speed/ping`, `down`, `up`, `fetch`, `ws` | The endpoints the speed test and the panel's Speed popup measure. Same-site requests only. |
 | `/login`, `/logout` | Password gate (only with `PASSWORD`). |
 | `/__relay_ip` | IP lookup JSON (GET/HEAD), behind the password gate. |
 | `/__relay_debug` | Turns debug mode on (`?on=0` off) for 24 hours. |
@@ -527,7 +581,7 @@ real-path mode for the **portal**, in Settings; the game's own host
 
 **Speed.** The injected client script is **not** inlined in every page any more
 (v0.13.0): it is built and minified once per Worker instance (full-line comments
-and indentation stripped: about 61 KB → 39 KB with the v0.13.0 additions) and
+and indentation stripped: about 62 KB minified with the speed popup) and
 served from `/__relay_inject.js?v=<hash>` with `Cache-Control: public,
 max-age=31536000, immutable` and an `ETag`. The version is the SHA-256 prefix of
 the script text, so a deploy that changes the script changes the URL. Each HTML
@@ -564,7 +618,7 @@ relay feels slow: **Smart Placement** (`"placement": { "mode": "smart" }` in
 many-request pages and games whose servers are far from you but can hurt when they
 are near; and a second hostname for game frames (see *Game frames on their own
 hostname*), which separates a game's traffic. Measure with a page you use before
-keeping either.
+keeping either: **Settings → Speed test** shows which hop is slow (see *Speed test*).
 
 **Cookie jar.** The Worker has no storage, so each visitor's browser keeps its
 own jar, as cookies on the relay's origin — **one relay cookie per upstream
@@ -798,6 +852,14 @@ site's. The panel's **Mode** button navigates to `/settings?site=<host>`; keep
 the `site=` parameter, because the server uses it to tell that request apart
 from a proxied site's own `/settings` link.
 
+The panel's **Speed** popup follows the same rule as the **IP** button: it calls the
+relay's own `/__relay_speed/…` endpoints with the native fetch (`origFetch`) and an
+absolute relay URL. Its code is written with Promise chains, not `async`/`await`, on
+purpose: a browser that cannot parse one syntax error in this file loses the **whole**
+injected script, so newer syntax is avoided in the injected script (the speed *page*
+and the Settings page are separate scripts and are not held to this). Keep every
+`/__relay_speed/` request same-origin: the endpoints refuse cross-site requests.
+
 The jar's cookie-name scheme, record format and base64url codec exist twice —
 the Worker's `jarCookieName`/`loadJar`/`storeSetCookies` and the injected
 script's `relayJarName`/`relayJarRecords`/`relayJarWrite` — and must stay
@@ -936,6 +998,18 @@ limits — is in `CHECKLIST.md`. This is the short version.
     handshake. A socket.io game (`/socket.io/?EIO=4&transport=polling`) no longer
     fails after 20 seconds.
 
+21. Speed test: Settings → **Speed test** → **Run test**. The Transfer section opens with a
+    headline such as "Download 412 Mbit/s (51.5 MB/s)" and shows Gbit/s once a rate passes
+    1000; **Proxied file** shows a rate for the default Cloudflare file; **Stop** ends a run;
+    **Copy results** pastes a report. With the data limit at 100 MB each stage's "Data moved"
+    stays near that. In the panel, **Speed** opens the popup with ping, download and upload.
+
+22. IP lines and Settings layout: Settings → **Check my IP** shows the lines with a small **hide**
+    at the end of the first line; **hide** removes them, **Check my IP** again shows fresh ones.
+    The panel's **IP** button behaves the same. In a full-screen browser window every Settings
+    row (browsing mode, privacy switches, cookie jar, game frames) keeps its text on normal
+    lines, with the button beside it, or below it on a narrow phone.
+
 ### Login test sites
 
 Use throwaway accounts: your password passes through your Worker and
@@ -1021,6 +1095,13 @@ change.
   request's `Referer` names the page's real site; WebSocket handshakes carry no
   `Referer`, so they are not translated, and a name the page derives some other
   way than the two patterns above is not recognised.
+- **Speed test numbers.** They are rates between your browser and the Worker (and, in the
+  proxied-file stage, the target site), measured in a few seconds: a Gbit/s result needs a
+  line, a browser and a Worker that can all carry it, and the Worker's own CPU and
+  Cloudflare's per-connection limits can cap it below your line speed. A single connection
+  is usually slower than several. Results vary with the time of day, the data center
+  serving you and the file's host; run it twice before drawing conclusions. The test moves
+  real data (see its data limit) and counts against the Worker's request quota.
 - **Target sites can block Cloudflare's IP ranges** (some anti-bot systems do).
   No code change can fix that; the diagnostic panel shows the status codes.
 - **Free-plan WebSocket idle timeout is 100 s.** An idle game or chat
