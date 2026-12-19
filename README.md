@@ -193,10 +193,17 @@ reports **real rates**: Mbit/s, switching to Gbit/s above 1000, with MB/s in bra
   stage is skipped as ramp-up and the rest is divided by the time it took, giving a
   sustained rate and the best single second. The headline at the top of the section is
   the best download and the upload.
-- *Proxied file*: a big file pulled **through the relay** — site → Worker → you — on one
-  and on four connections. This is the whole proxy path, not just you ↔ Worker. The
-  default is `https://speed.cloudflare.com/__down?bytes=25000000`; put any large
-  file's address in the field, or empty it to skip the stage.
+- *Fast.com / proxied file*: the proxy path measured against **Fast.com's servers**
+  (Netflix's cache servers, a far better reference than one file on one CDN). The Worker
+  asks fast.com for a few servers (`/__relay_speed/fast`; the token is read from fast.com's
+  script, with the long-published public token as a fallback, and the answer is cached for
+  two minutes; only Netflix hostnames are accepted). The test then reads them **directly
+  from your browser** (4 connections, your own line) and **through the relay** (one and four
+  connections, site → Worker → you) and prints both, with how much of your direct speed the
+  relay keeps. If the servers do not allow the browser to read them directly, only the
+  relay rows count. Type the address of any big file into the field instead of `fast.com`
+  to use that file for the relay rows, or empty the field to skip the stage. If Fast.com is
+  unreachable the section says so, with the reason.
 - *Sites*: up to six addresses, each timed directly from your browser, through the
   relay and from the Worker (median of three), with the relay's overhead.
 - *WebSocket*: a round-trip echo in the Worker, optionally also through the relay's
@@ -208,10 +215,10 @@ A **Data limit per stage** (100 MB, 500 MB, 2 GB or 8 GB; default 500 MB) bounds
 download, upload and proxied-file stage, so a Gbit/s line cannot move more than that per
 stage; with the default limits the whole test moves roughly as much data as your
 connection carries in fifteen seconds, up to those caps. Nothing is stored. The endpoints
-(`/__relay_speed/ping`, `down`, `up`, `fetch`, `ws`) sit behind the password gate and
+(`/__relay_speed/ping`, `down`, `up`, `fetch`, `fast`, `ws`) sit behind the password gate and
 refuse a request that declares itself cross-site (`Sec-Fetch-Site` or `Origin`), so a page
 on another site cannot make the relay stream megabytes at you; `fetch` refuses private
-and local targets like the rest of the relay. `down` serves at most 50 MB per request,
+and local targets like the rest of the relay. `down` serves at most 8 MB per request (one prebuilt buffer, sent as a plain body),
 `up` counts and drops at most 64 MB per request and `fetch` reads at most 8 MB.
 
 **Logging in:** sites you sign into stay signed in — see *Cookie jar* below.
@@ -243,16 +250,18 @@ first failure, on real-path sites, and from page load when the debug bar is on.
 On game sites it is not created after a failure at all (it would sit on top of
 the game), only when the debug bar is on.
 
-**Speed button in the panel.** **Speed** in the diagnostic panel (the `relay` button's
-popup) opens a small popup in the middle of the page and runs a quick test: seven ping
-round trips (the first is skipped), 3 s of download over four connections (stops at
-150 MB), 3 s of upload over two (stops at 50 MB). It shows ping, download and upload as
-Mbit/s or Gbit/s with MB/s in brackets, and has **Run again**, **Full test** (opens
-`/speedtest`) and **×** (closes it and stops a run in progress). It uses the page's
-original `fetch` against the relay's own address, so the patched `fetch` never rewrites
-those requests, and a failure (for example an HTTP 403 from the cross-site refusal)
-is shown in the popup as "test failed". On game sites the panel button exists only
-when the debug bar is on.
+**Speed button in the panel.** **Speed** in the diagnostic panel opens a small popup in the
+middle of the page. **Drag its title bar** (mouse or touch) to move it. It runs: seven ping
+round trips (the first is skipped); then the Fast.com servers, read **directly** by your
+browser for 3 s on four connections (your own line) and **through the relay** for 3 s (the
+proxy path), each stopping at 150 MB, with how much of your line the relay delivers; then
+3 s of upload to the Worker over two connections (stops at 50 MB). Rates are Mbit/s or
+Gbit/s with MB/s in brackets. If Fast.com is unreachable it says why and measures the
+Worker's own download instead. A stage that fails shows the reason (an HTTP status or the
+error) rather than a zero. **Run again** repeats; **Full test** opens `/speedtest?from=panel`
+in a new tab; **×** closes the popup and stops a run in progress. It uses the page's original
+`fetch`, so the patched `fetch` never rewrites those requests. On game sites the panel
+button exists only when the debug bar is on.
 
 **Debug mode:** turn it on in Settings → **Debug bar**, or visit
 `https://relay.<username>.workers.dev/__relay_debug` (`?on=0` turns it off), for
@@ -284,8 +293,8 @@ their own.
 | `/` | Homepage. |
 | `/settings` | Settings page and its form posts. `?site=<host>` opens it with that site filled in (the panel's **Mode** button); `?note=` carries the confirmation after a change. |
 | `/cookies` | Cookie manager (names only); POST clears one site or all. |
-| `/speedtest` | Speed test page (behind the password gate). |
-| `/__relay_speed/ping`, `down`, `up`, `fetch`, `ws` | The endpoints the speed test and the panel's Speed popup measure. Same-site requests only. |
+| `/speedtest` | Speed test page (behind the password gate). The panel's **Full test** opens `/speedtest?from=panel` in a new tab: `from` marks it as the relay's own page, because a bare `/speedtest` asked for from a proxied page (either browsing mode) is repaired into that site's own `/speedtest`. |
+| `/__relay_speed/ping`, `down`, `up`, `fetch`, `fast`, `ws` | The endpoints the speed test and the panel's Speed popup measure. Same-site requests only. |
 | `/login`, `/logout` | Password gate (only with `PASSWORD`). |
 | `/__relay_ip` | IP lookup JSON (GET/HEAD), behind the password gate. |
 | `/__relay_debug` | Turns debug mode on (`?on=0` off) for 24 hours. |
@@ -335,7 +344,7 @@ CSS `url()`) works inside files the relay never parses.
   (written for the real site; on a script, worker or framed document served from
   the relay they only break it), `Link` (carries raw preload URLs that bypass the
   relay), `Report-To`, `Reporting-Endpoints`, `NEL`, `Alt-Svc`, `Expect-CT`,
-  `Public-Key-Pins` and, as before, `Referrer-Policy` (it strips the `Referer`
+  `Public-Key-Pins`, `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` (and their report-only variants) and, as before, `Referrer-Policy` (it strips the `Referer`
   from a file's own subrequests, which the recovery below depends on) and
   `Set-Cookie`. The response is re-wrapped only when one of them is present. The
   final URL after redirects is read **before** any re-wrap, because a re-wrapped
@@ -743,6 +752,19 @@ installed — an API the browser does not provide is skipped rather than patched
 blindly — and each risky patch is wrapped in its own `try`/`catch` so one failing
 patch cannot silently disable the rest.
 
+**Links read inside event handlers.** The attribute and property hooks return the page the
+*real* URL of a link (so frameworks find no mismatch). That is wrong at one moment: inside
+a click, key or submit handler, page code very often navigates with what it reads —
+`location.href = link.href`, which is how Google's result and paging links work — and the real
+URL leaves the relay in every browser, not only where the Navigation API cannot catch it.
+So while a `click`, `auxclick`, `mousedown`, `mouseup`, pointer, touch, key, `submit` or
+`contextmenu` event is being dispatched (`window.event`), `a.href`, `area.href`,
+`form.action` and `getAttribute('href' / 'action' / 'formaction')` return the **proxied**
+address; outside an event they return the real one as before. Not applied to real-path
+sites, where routers read the real path. Debug mode still logs any navigation that leaves
+the relay (`NAVGUARD`); if a Google page still escapes, press **Copy** in the panel right
+after and send it with the browser name.
+
 **Real-path mode.** Sites whose client-side router reads `location.pathname`
 (Next.js, React Router, GitHub's React apps, Poki) cannot work under a
 path-embedded scheme: they see `/https://host/page` instead of `/page`, fail to
@@ -1000,7 +1022,7 @@ limits — is in `CHECKLIST.md`. This is the short version.
 
 21. Speed test: Settings → **Speed test** → **Run test**. The Transfer section opens with a
     headline such as "Download 412 Mbit/s (51.5 MB/s)" and shows Gbit/s once a rate passes
-    1000; **Proxied file** shows a rate for the default Cloudflare file; **Stop** ends a run;
+    1000; the **Fast.com** section shows your direct line and the relay's rate; **Stop** ends a run;
     **Copy results** pastes a report. With the data limit at 100 MB each stage's "Data moved"
     stays near that. In the panel, **Speed** opens the popup with ping, download and upload.
 
