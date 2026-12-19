@@ -350,30 +350,36 @@
   the relay already drops, and once everything is served from the relay's
   origin its host lists block the proxied copies of the site's own scripts,
   images and requests.
-- Speed test (`/speedtest`, linked from Settings → **Speed test**), now reporting real
-  rates. It measures the relay one hop at a time — latency to the Worker and the data
-  center serving you, download and upload, a real file pulled through the relay, sites
+- Speed test (`/speedtest`, linked from Settings → **Speed test**), reporting real rates. It
+  measures the relay one hop at a time — latency to the Worker and the data center serving
+  you, download and upload, Fast.com's servers read directly and through the relay, sites
   compared direct / via relay / from the Worker, and a WebSocket echo — and prints every
   throughput as Mbit/s, switching to Gbit/s above 1000, with MB/s in brackets. Download and
   upload are **time-boxed** (one connection for 3 s, six for 5 s, four upload connections for
   4 s): the first part is skipped as ramp-up, the rest divided by the time it took, and the
   sustained rate and the best single second are both shown, under a headline with the best
-  download and the upload. A **Proxied file** stage pulls a big file (default
-  `https://speed.cloudflare.com/__down?bytes=25000000`, editable, empty skips it) through
-  the whole path, site to Worker to you, on one and on four connections. A **Data limit per
-  stage** (100 MB / 500 MB / 2 GB / 8 GB, default 500 MB) bounds every download, upload and
-  proxied-file stage. The verdict at the end reads the new numbers, and **Copy results**
-  includes them. The endpoints (`/__relay_speed/ping`, `down`, `up`, `fetch`, `ws`) are
-  behind the password gate and refuse cross-site requests; `/speedtest` and
-  `/__relay_speed/` are in the Service Worker's own-path list and answered before the
-  escape-recovery logic.
-- **Speed** button in the diagnostic panel. It opens a small popup in the middle of the
-  page that runs a quick ping / download (3 s, four connections, 150 MB cap) / upload (3 s,
-  two connections, 50 MB cap) and shows the results in Mbit/s or Gbit/s, with **Run again**,
-  **Full test** (opens `/speedtest`) and **×**, which also stops a run. It calls the relay's
-  own endpoints with the native fetch and is written with Promise chains rather than
-  `async`/`await`, so a browser that cannot parse the newer syntax still loads the rest of
-  the injected script. Clicks inside it are not treated as page links.
+  download and the upload. A **Data limit per stage** (100 MB / 500 MB / 2 GB / 8 GB, default
+  500 MB) bounds every download, upload and relay stage; every stage also has a stall guard
+  (aborted 2.5 s after its time is up) and keeps the reason of a failure, so an empty result
+  says why ("failed (HTTP 502)") instead of showing zero. The **Fast.com** stage
+  (`/__relay_speed/fast`: the Worker reads fast.com's token, asks its API for Netflix cache
+  servers, keeps them for two minutes, accepts only Netflix hostnames) reads those servers
+  directly from the browser (the speed of your own line) and through the relay on one and
+  four connections, and reports how much of the direct speed the relay delivers; a custom
+  big-file address can replace it, and the stage says so when Fast.com is unreachable. The
+  endpoints (`/__relay_speed/ping`, `down`, `up`, `fetch`, `fast`, `ws`) are behind the
+  password gate and refuse cross-site requests; `/speedtest` and `/__relay_speed/` are in the
+  Service Worker's own-path list and answered before the escape-recovery logic.
+- **Speed** button in the diagnostic panel. It opens a small popup in the middle of the page,
+  **draggable by its title bar** (pointer events: mouse and touch), that runs a quick ping, the
+  Fast.com servers read directly (your line, 3 s, four connections) and through the relay
+  (3 s), and an upload to the Worker (3 s, two connections), and shows Mbit/s or Gbit/s with
+  how much of your line the relay delivers; with **Run again**, **Full test** and **×**, which
+  also stops a run. It falls back to the Worker's own bytes when Fast.com is unreachable and
+  shows the reason of any failed stage. It calls the relay's own endpoints with the native
+  fetch and is written with Promise chains rather than `async`/`await`, so a browser that
+  cannot parse the newer syntax still loads the rest of the injected script. Clicks inside it
+  are not treated as page links.
 - **hide** button on the IP readouts, at the end of the first line, in Settings → Your IP
   and in the panel's IP lines. Pressing **Check my IP** / **IP** again still refreshes; **hide**
   removes the lines, and a reply that arrives after **hide** is discarded (a sequence
@@ -485,6 +491,16 @@
   streaming is not what limits a Gbit/s measurement.
 - The panel header wraps its buttons on narrow screens instead of overflowing, now that it
   has a **Speed** button next to IP, Mode, Frames, Link and Copy.
+- The speed test's download bytes come from one prebuilt 8 MB buffer, built once per
+  isolate from a random 64 KB block and sent as a plain body, instead of a stream that ran
+  JavaScript for every chunk: no per-chunk CPU in the Worker, no stall inside the stream.
+  Clients request 8 MB per call and loop; `down` clamps to 8 MB.
+- `Cross-Origin-Opener-Policy` and `Cross-Origin-Embedder-Policy` (and the report-only
+  variants) join the response headers that are stripped: both are written for the target's
+  own origin, and on the relay's shared origin they can sever `window.opener` or block
+  proxied cross-origin resources.
+- Reading a link's `href` or a form's `action` inside a click, key or submit handler now
+  returns the proxied address (see Fixed: Google pages escaping the relay).
 
 ### Fixed
 - `upstream.url` was blanked whenever a header was stripped. Re-wrapping a
@@ -522,6 +538,20 @@
 - A cookie with a malformed percent-escape (`%E0%A4%A`) made `decodeURIComponent` throw
   while the password cookie was being read, which ended in the relay's 500 page instead of
   the login redirect. Cookie values that cannot be decoded are now used as they are.
+- "Full test" in the speed popup ended on the proxied site's own `/speedtest` (a 404) from
+  every proxied page, in original and in real-path mode. The server treats a request for a
+  relay path whose `Referer` is a proxied page as that site's escaped link and repairs it into
+  the site; a bare `/speedtest` looked exactly like that. The button now opens
+  `/speedtest?from=panel` in a new tab, and a `from` parameter marks the request as the
+  relay's own (the same device `?site=` gives `/settings`).
+- Speed results of zero or empty: a stalled stream could hang a stage with no result, and a
+  failed stage showed an empty or zero rate without a cause. Stages now abort 2.5 s after
+  their time, and report the HTTP status or error that stopped them.
+- Pages escaping the relay, Google above all. The hooks hand the page the real URL of a link,
+  so a handler that did `location.href = link.href` (Google's result and paging links, many
+  other sites) navigated to the real address, which only Chromium's Navigation API could catch.
+  Inside click, key and submit handlers the hooks now return the proxied address (not in
+  real-path mode), so the navigation stays on the relay in every browser.
 
 ## v0.12.0
 
