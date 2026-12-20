@@ -60,6 +60,8 @@ is not proof of a relay fault: compare it with the same site opened directly.
 - [ ] 2.20 **Full test, original mode:** on `RELAY/https://example.com` open the popup → **Full test**: a **new tab** opens `RELAY/speedtest?from=panel` showing the speed test (not example.com's 404 or a redirect into `example.com/speedtest`).
 - [ ] 2.21 **Full test, real-path mode:** on a real-path site (`bbc.com` switched in Settings) the same button opens the speed test in a new tab, not the site's own `/speedtest`. Also try with the popup blocker on: if no tab opens, the current tab goes to the speed test.
 - [ ] 2.22 **Zero results:** in DevTools → Network, block `/__relay_speed/down` and run the test: the download rows say `failed (...)` with a reason; the test does not hang and never prints "0 Mbit/s". Unblock and the numbers return.
+- [ ] 2.23 **Accuracy:** with `https://fast.com` open in another tab on the same network (same VPN or none), note its number; run the speed test: **Your line, direct** is within about 20% of it. A VPN shows as the network name in the latency section and a long ping; that is the route, not the relay.
+- [ ] 2.24 **Upload:** the upload row shows a rate close to your real upload speed (not "failed (no data came back)") even on a slow uplink; stopping the test mid-upload leaves no stuck requests in Network.
 
 ## 3. Search engines
 
