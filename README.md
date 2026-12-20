@@ -14,6 +14,7 @@ https://relay.<username>.workers.dev/https://example.com/page?x=1
 - `CHANGELOG.md`: what changed in each version.
 - `CHECKLIST.md`: the full tiered test checklist, from ordinary sites to complex ones.
 - `archive/`: previous versions of the worker, kept for reference.
+- `docs/`: screenshots used in this README.
 
 ---
 
@@ -228,6 +229,22 @@ refuse a request that declares itself cross-site (`Sec-Fetch-Site` or `Origin`),
 on another site cannot make the relay stream megabytes at you; `fetch` refuses private
 and local targets like the rest of the relay. `down` serves at most 8 MB per request (one prebuilt buffer, sent as a plain body),
 `up` counts and drops at most 64 MB per request and `fetch` reads at most 8 MB.
+
+**Reference: Fast.com opened through the relay.** `https://fast.com` itself works through the
+relay and makes a useful yardstick for the speed test above: the screenshot shows it loaded
+in the relay (the panel's **IP** lines and `page:` row are visible on the right) and
+reporting 99 Mbps down, 2.8 Mbps up, and 182 ms unloaded / 493 ms loaded latency. The
+`ERR POST …/speedtest/range/…` lines in the panel are Fast.com's own requests being
+cancelled when its test ends; they are not relay failures.
+
+![Fast.com opened through the relay: 99 Mbps download, 2.8 Mbps upload, 182 ms unloaded and 493 ms loaded latency, with the relay panel open showing the IP lines](docs/speedtest-fastcom-via-relay.png)
+
+**Known issue (open).** On the same connection, Fast.com opened directly reads about
+72 Mbps and Fast.com through the relay reads 99, but the relay's own speed test read far
+lower — about 13.5 Mbit/s and, in another run, 1.4 Mbit/s. The numbers do not agree, so the
+speed test is under-reading and its results should not be trusted yet. Compare any run with
+Fast.com in another tab (see `CHECKLIST.md` 2.23) and report the difference together with the
+panel's **Copy** text.
 
 **Logging in:** sites you sign into stay signed in — see *Cookie jar* below.
 Use a throwaway account to try it: your password passes through your Worker and
