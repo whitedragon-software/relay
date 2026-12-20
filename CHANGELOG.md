@@ -355,31 +355,35 @@
   you, download and upload, Fast.com's servers read directly and through the relay, sites
   compared direct / via relay / from the Worker, and a WebSocket echo — and prints every
   throughput as Mbit/s, switching to Gbit/s above 1000, with MB/s in brackets. Download and
-  upload are **time-boxed** (one connection for 3 s, six for 5 s, four upload connections for
-  4 s): the first part is skipped as ramp-up, the rest divided by the time it took, and the
-  sustained rate and the best single second are both shown, under a headline with the best
-  download and the upload. A **Data limit per stage** (100 MB / 500 MB / 2 GB / 8 GB, default
-  500 MB) bounds every download, upload and relay stage; every stage also has a stall guard
-  (aborted 2.5 s after its time is up) and keeps the reason of a failure, so an empty result
-  says why ("failed (HTTP 502)") instead of showing zero. The **Fast.com** stage
+  upload are **time-boxed** (one connection for 4 s, six for 8 s, four upload connections for
+  6 s) and a rate is the **best sustained window** of the run (at least 2 s, 40% of the
+  stage), after the connections have filled; the best single second is shown too. Upload is
+  counted with `XMLHttpRequest` upload progress. A **Data limit per stage** (100 MB / 500 MB /
+  2 GB / 8 GB, default 500 MB) bounds every download, upload and relay stage; every stage has a
+  stall guard (aborted 2.5 s after its time is up), retries a failed request (on the next
+  server for Fast.com) and keeps the reason of any failure, so an empty result says why
+  ("failed (HTTP 502)") instead of showing zero. The **Fast.com** stage
   (`/__relay_speed/fast`: the Worker reads fast.com's token, asks its API for Netflix cache
   servers, keeps them for two minutes, accepts only Netflix hostnames) reads those servers
-  directly from the browser (the speed of your own line) and through the relay on one and
-  four connections, and reports how much of the direct speed the relay delivers; a custom
-  big-file address can replace it, and the stage says so when Fast.com is unreachable. The
-  endpoints (`/__relay_speed/ping`, `down`, `up`, `fetch`, `fast`, `ws`) are behind the
-  password gate and refuse cross-site requests; `/speedtest` and `/__relay_speed/` are in the
-  Service Worker's own-path list and answered before the escape-recovery logic.
+  directly from the browser (the speed of your own line, 6 connections, 6 s) and through the
+  relay on one and six connections, and reports how much of the direct speed the relay
+  delivers; a custom big-file address can replace it, and the stage says so when Fast.com is
+  unreachable. The verdict compares the best relay rate with the direct one ("close", "lower",
+  "much lower") and recognises a VPN or hosting network as the likely source of long round
+  trips. The endpoints (`/__relay_speed/ping`, `down`, `up`, `fetch`, `fast`, `ws`) are behind
+  the password gate and refuse cross-site requests; `/speedtest` and `/__relay_speed/` are in
+  the Service Worker's own-path list and answered before the escape-recovery logic.
 - **Speed** button in the diagnostic panel. It opens a small popup in the middle of the page,
   **draggable by its title bar** (pointer events: mouse and touch), that runs a quick ping, the
-  Fast.com servers read directly (your line, 3 s, four connections) and through the relay
-  (3 s), and an upload to the Worker (3 s, two connections), and shows Mbit/s or Gbit/s with
-  how much of your line the relay delivers; with **Run again**, **Full test** and **×**, which
-  also stops a run. It falls back to the Worker's own bytes when Fast.com is unreachable and
-  shows the reason of any failed stage. It calls the relay's own endpoints with the native
-  fetch and is written with Promise chains rather than `async`/`await`, so a browser that
-  cannot parse the newer syntax still loads the rest of the injected script. Clicks inside it
-  are not treated as page links.
+  Fast.com servers read directly (your line, 5 s, six connections) and through the relay (5 s),
+  and an upload to the Worker (4 s, three connections, counted with `XMLHttpRequest` upload
+  progress), and shows Mbit/s or Gbit/s with how much of your line the relay delivers; with
+  **Run again**, **Full test** and **×**, which also stops a run. It falls back to the Worker's
+  own bytes when Fast.com is unreachable, retries failed requests and shows the reason and the
+  count of any failure. It calls the relay's own endpoints with the native `fetch` and the
+  original `XMLHttpRequest.open`/`send` and is written with Promise chains rather than
+  `async`/`await`, so a browser that cannot parse the newer syntax still loads the rest of the
+  injected script. Clicks inside it are not treated as page links.
 - **hide** button on the IP readouts, at the end of the first line, in Settings → Your IP
   and in the panel's IP lines. Pressing **Check my IP** / **IP** again still refreshes; **hide**
   removes the lines, and a reply that arrives after **hide** is discarded (a sequence
@@ -552,6 +556,13 @@
   other sites) navigated to the real address, which only Chromium's Navigation API could catch.
   Inside click, key and submit handlers the hooks now return the proxied address (not in
   real-path mode), so the navigation stays on the relay in every browser.
+- Speed test numbers far below the real speed, and upload "no data". Averages that included
+  TCP ramp-up over short runs read about half of a fast.com result on a link with a 570 ms
+  round trip, one failed request ended a whole stage, and uploads of 512 KB bodies finished
+  nothing in time on a slow uplink. Rates are now the best sustained window of longer stages,
+  uploads are counted from upload progress, and requests are retried. Checked against a link
+  shaped to 40 Mbit/s with a 570 ms round trip: 40.1 Mbit/s. The old verdict also blamed the
+  relay whenever relay and direct rows differed by noise; it now says how close they are.
 
 ## v0.12.0
 
