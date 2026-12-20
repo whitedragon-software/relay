@@ -188,22 +188,30 @@ reports **real rates**: Mbit/s, switching to Gbit/s above 1000, with MB/s in bra
 - *Latency*: twelve round trips to the Worker (the first, which includes connecting, is
   reported separately), the Cloudflare data center serving you, your network, HTTP
   version, best / typical / worst and jitter.
-- *Download and upload*: time-boxed rather than one fixed-size file. One connection for
-  3 s, six connections for 5 s, four upload connections for 4 s; the first part of each
-  stage is skipped as ramp-up and the rest is divided by the time it took, giving a
-  sustained rate and the best single second. The headline at the top of the section is
-  the best download and the upload.
+- *Download and upload*: time-boxed rather than one fixed-size file. One connection for 4 s,
+  six connections for 8 s, four upload connections for 6 s. **A rate is the best sustained
+  window of the run** — at least 2 s, 40% of the stage — taken after the connections have
+  filled, not an average that includes the ramp-up: a long round trip (a VPN) needs seconds
+  to fill a connection, and an average over a short run reads far below the real speed. The
+  best single second is shown too. Upload is counted with `XMLHttpRequest` upload progress,
+  the bytes leaving the browser, so a slow uplink that finishes no whole request in time
+  still gives a number (bodies start at 256 KB and double while a request finishes in under
+  2 s). A failed request is retried (on the next server for Fast.com) and the reason of any
+  failure is shown. The headline at the top of the section is the best download and the
+  upload. In a check against a link shaped to 40 Mbit/s with a 570 ms round trip the
+  download read 40.1 Mbit/s.
 - *Fast.com / proxied file*: the proxy path measured against **Fast.com's servers**
   (Netflix's cache servers, a far better reference than one file on one CDN). The Worker
   asks fast.com for a few servers (`/__relay_speed/fast`; the token is read from fast.com's
   script, with the long-published public token as a fallback, and the answer is cached for
   two minutes; only Netflix hostnames are accepted). The test then reads them **directly
-  from your browser** (4 connections, your own line) and **through the relay** (one and four
-  connections, site → Worker → you) and prints both, with how much of your direct speed the
-  relay keeps. If the servers do not allow the browser to read them directly, only the
-  relay rows count. Type the address of any big file into the field instead of `fast.com`
-  to use that file for the relay rows, or empty the field to skip the stage. If Fast.com is
-  unreachable the section says so, with the reason.
+  from your browser** (6 connections, 6 s: your own line) and **through the relay** (one
+  connection for 5 s, six for 8 s: site → Worker → you) and prints both, with how much of
+  your direct speed the relay delivers. The two are measured one after the other, so a few
+  percent either way is noise. If the servers do not allow the browser to read them
+  directly, only the relay rows count. Type the address of any big file into the field
+  instead of `fast.com` to use that file for the relay rows, or empty the field to skip the
+  stage. If Fast.com is unreachable the section says so, with the reason.
 - *Sites*: up to six addresses, each timed directly from your browser, through the
   relay and from the Worker (median of three), with the relay's overhead.
 - *WebSocket*: a round-trip echo in the Worker, optionally also through the relay's
@@ -214,7 +222,7 @@ reports **real rates**: Mbit/s, switching to Gbit/s above 1000, with MB/s in bra
 A **Data limit per stage** (100 MB, 500 MB, 2 GB or 8 GB; default 500 MB) bounds every
 download, upload and proxied-file stage, so a Gbit/s line cannot move more than that per
 stage; with the default limits the whole test moves roughly as much data as your
-connection carries in fifteen seconds, up to those caps. Nothing is stored. The endpoints
+connection carries in thirty seconds, up to those caps. Nothing is stored. The endpoints
 (`/__relay_speed/ping`, `down`, `up`, `fetch`, `fast`, `ws`) sit behind the password gate and
 refuse a request that declares itself cross-site (`Sec-Fetch-Site` or `Origin`), so a page
 on another site cannot make the relay stream megabytes at you; `fetch` refuses private
@@ -253,15 +261,16 @@ the game), only when the debug bar is on.
 **Speed button in the panel.** **Speed** in the diagnostic panel opens a small popup in the
 middle of the page. **Drag its title bar** (mouse or touch) to move it. It runs: seven ping
 round trips (the first is skipped); then the Fast.com servers, read **directly** by your
-browser for 3 s on four connections (your own line) and **through the relay** for 3 s (the
+browser for 5 s on six connections (your own line) and **through the relay** for 5 s (the
 proxy path), each stopping at 150 MB, with how much of your line the relay delivers; then
-3 s of upload to the Worker over two connections (stops at 50 MB). Rates are Mbit/s or
-Gbit/s with MB/s in brackets. If Fast.com is unreachable it says why and measures the
-Worker's own download instead. A stage that fails shows the reason (an HTTP status or the
-error) rather than a zero. **Run again** repeats; **Full test** opens `/speedtest?from=panel`
+4 s of upload to the Worker over three connections (stops at 50 MB). Rates are the best
+sustained window of each run, as Mbit/s or Gbit/s with MB/s in brackets. If Fast.com is
+unreachable it says why and measures the Worker's own download instead. A stage that fails
+shows the reason (an HTTP status or the error) rather than a zero, and failed requests are
+counted next to the rate. **Run again** repeats; **Full test** opens `/speedtest?from=panel`
 in a new tab; **×** closes the popup and stops a run in progress. It uses the page's original
-`fetch`, so the patched `fetch` never rewrites those requests. On game sites the panel
-button exists only when the debug bar is on.
+`fetch` and `XMLHttpRequest`, so the patched ones never rewrite those requests. On game
+sites the panel button exists only when the debug bar is on.
 
 **Debug mode:** turn it on in Settings → **Debug bar**, or visit
 `https://relay.<username>.workers.dev/__relay_debug` (`?on=0` turns it off), for
@@ -1124,6 +1133,12 @@ change.
   is usually slower than several. Results vary with the time of day, the data center
   serving you and the file's host; run it twice before drawing conclusions. The test moves
   real data (see its data limit) and counts against the Worker's request quota.
+- **A slow speed test on a VPN is the VPN.** The test measures from your browser's network.
+  If the network shown in the latency section is a VPN or hosting provider (the verdict says
+  so), round trips of several hundred milliseconds and a download below your plain line speed
+  come from that route and not from the relay; compare the **Your line, direct** row, which
+  goes through the same route, with **Through the relay**.
+
 - **Target sites can block Cloudflare's IP ranges** (some anti-bot systems do).
   No code change can fix that; the diagnostic panel shows the status codes.
 - **Free-plan WebSocket idle timeout is 100 s.** An idle game or chat
