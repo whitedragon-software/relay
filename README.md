@@ -201,18 +201,23 @@ reports **real rates**: Mbit/s, switching to Gbit/s above 1000, with MB/s in bra
   failure is shown. The headline at the top of the section is the best download and the
   upload. In a check against a link shaped to 40 Mbit/s with a 570 ms round trip the
   download read 40.1 Mbit/s.
-- *Fast.com / proxied file*: the proxy path measured against **Fast.com's servers**
-  (Netflix's cache servers, a far better reference than one file on one CDN). The Worker
-  asks fast.com for a few servers (`/__relay_speed/fast`; the token is read from fast.com's
-  script, with the long-published public token as a fallback, and the answer is cached for
-  two minutes; only Netflix hostnames are accepted). The test then reads them **directly
-  from your browser** (6 connections, 6 s: your own line) and **through the relay** (one
-  connection for 5 s, six for 8 s: site → Worker → you) and prints both, with how much of
-  your direct speed the relay delivers. The two are measured one after the other, so a few
-  percent either way is noise. If the servers do not allow the browser to read them
-  directly, only the relay rows count. Type the address of any big file into the field
+- *Fast.com / proxied file*: the proxy path measured against **Fast.com's servers** (Netflix's
+  cache servers, a far better reference than one file on one CDN). Fast.com picks its servers by
+  the address that asks, so there are two lists. The Worker asks (`/__relay_speed/fast`: the token
+  is read from fast.com's script, with the long-published public token as a fallback; cached for
+  two minutes; only Netflix hostnames accepted) and gets the servers nearest the **Worker** —
+  the ones the relay really uses. The **browser** asks fast.com's API itself, with the same
+  public token, and gets the servers nearest **you**. The test reads the servers near you
+  **directly** (6 connections, 6 s: your own line, what fast.com shows you) and the Worker's
+  servers **through the relay** (one connection for 6 s, six for 8 s: site → Worker → you), in
+  **two interleaved rounds** (direct, relay, direct, relay) and keeps the best round of each,
+  so a drifting connection does not favour whichever went first. It prints both, how much of
+  your direct speed the relay delivers, the median time to first byte of each and the cities of
+  both server lists. If the browser cannot read fast.com's API (CORS) the direct reading falls
+  back to the Worker's servers and says so. Type the address of any big file into the field
   instead of `fast.com` to use that file for the relay rows, or empty the field to skip the
-  stage. If Fast.com is unreachable the section says so, with the reason.
+  stage. If Fast.com is unreachable the section says so, with the reason. Do not run Fast.com
+  or anything heavy in another tab while the test runs.
 - *Sites*: up to six addresses, each timed directly from your browser, through the
   relay and from the Worker (median of three), with the relay's overhead.
 - *WebSocket*: a round-trip echo in the Worker, optionally also through the relay's
@@ -239,12 +244,18 @@ cancelled when its test ends; they are not relay failures.
 
 ![Fast.com opened through the relay: 99 Mbps download, 2.8 Mbps upload, 182 ms unloaded and 493 ms loaded latency, with the relay panel open showing the IP lines](docs/speedtest-fastcom-via-relay.png)
 
-**Known issue (open).** On the same connection, Fast.com opened directly reads about
-72 Mbps and Fast.com through the relay reads 99, but the relay's own speed test read far
-lower — about 13.5 Mbit/s and, in another run, 1.4 Mbit/s. The numbers do not agree, so the
-speed test is under-reading and its results should not be trusted yet. Compare any run with
-Fast.com in another tab (see `CHECKLIST.md` 2.23) and report the difference together with the
-panel's **Copy** text.
+**Known issue (being verified).** On the same connection Fast.com opened directly reads about
+72 Mbps and Fast.com through the relay reads 43–99 depending on the run, but the relay's own
+speed test read far lower — about 13.5 and, in another run, 1.4 Mbit/s. Causes found and
+changed: (1) "your line, direct" read servers chosen for the *Worker's* address, far from you,
+not the servers fast.com shows you; the browser now asks fast.com's API itself. (2) One
+short run per side, measured one after the other, let a drifting connection favour either;
+the Full test now runs two interleaved rounds. (3) Time to first byte was not reported; it is
+now, for both paths. Two things the test cannot change: the route from your network to
+Cloudflare (a VPN or hosting network shows up in the latency section and the relay speed varies
+widely with it), and anything else using the connection during the test. Compare with Fast.com
+in another tab **after** the test, not during (see `CHECKLIST.md` 2.23), and send the panel's
+**Copy** text with any difference over about 30%.
 
 **Logging in:** sites you sign into stay signed in — see *Cookie jar* below.
 Use a throwaway account to try it: your password passes through your Worker and
@@ -277,17 +288,19 @@ the game), only when the debug bar is on.
 
 **Speed button in the panel.** **Speed** in the diagnostic panel opens a small popup in the
 middle of the page. **Drag its title bar** (mouse or touch) to move it. It runs: seven ping
-round trips (the first is skipped); then the Fast.com servers, read **directly** by your
-browser for 5 s on six connections (your own line) and **through the relay** for 5 s (the
-proxy path), each stopping at 150 MB, with how much of your line the relay delivers; then
-4 s of upload to the Worker over three connections (stops at 50 MB). Rates are the best
-sustained window of each run, as Mbit/s or Gbit/s with MB/s in brackets. If Fast.com is
-unreachable it says why and measures the Worker's own download instead. A stage that fails
-shows the reason (an HTTP status or the error) rather than a zero, and failed requests are
-counted next to the rate. **Run again** repeats; **Full test** opens `/speedtest?from=panel`
-in a new tab; **×** closes the popup and stops a run in progress. It uses the page's original
-`fetch` and `XMLHttpRequest`, so the patched ones never rewrite those requests. On game
-sites the panel button exists only when the debug bar is on.
+round trips (the first is skipped); then the Fast.com servers near **you**, read **directly** by
+your browser for 6 s on six connections (your own line), and the Worker's servers read
+**through the relay** for 6 s (the proxy path), each stopping at 150 MB, with how much of your
+line the relay delivers, the time to first byte of each and the cities of both server lists;
+then 4 s of upload to the Worker over three connections (stops at 50 MB). Rates are the best
+sustained window of each run, as Mbit/s or Gbit/s with MB/s in brackets. It is one quick round;
+**Full test** does two interleaved rounds. If Fast.com is unreachable it says why and measures
+the Worker's own download instead; if the browser cannot read fast.com's API it falls back to
+the Worker's servers for the direct reading and says so. A stage that fails shows the reason
+and the count of failed requests rather than a zero. **Run again** repeats; **Full test**
+opens `/speedtest?from=panel` in a new tab; **×** closes the popup and stops a run in
+progress. It uses the page's original `fetch` and `XMLHttpRequest`, so the patched ones never
+rewrite those requests. On game sites the panel button exists only when the debug bar is on.
 
 **Debug mode:** turn it on in Settings → **Debug bar**, or visit
 `https://relay.<username>.workers.dev/__relay_debug` (`?on=0` turns it off), for
