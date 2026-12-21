@@ -62,6 +62,9 @@ is not proof of a relay fault: compare it with the same site opened directly.
 - [ ] 2.22 **Zero results:** in DevTools → Network, block `/__relay_speed/down` and run the test: the download rows say `failed (...)` with a reason; the test does not hang and never prints "0 Mbit/s". Unblock and the numbers return.
 - [ ] 2.23 **Accuracy:** with `https://fast.com` open in another tab on the same network (same VPN or none), note its number; run the speed test: **Your line, direct** is within about 20% of it. A VPN shows as the network name in the latency section and a long ping; that is the route, not the relay.
 - [ ] 2.24 **Upload:** the upload row shows a rate close to your real upload speed (not "failed (no data came back)") even on a slow uplink; stopping the test mid-upload leaves no stuck requests in Network.
+- [ ] 2.25 **Server lists:** the Fast.com section's "Servers" row names two places: "direct: <a city near you> (servers near you)" and "through the relay: <a city near the Worker>". If it says "servers near the Worker: the Fast.com API could not be read from the browser", the browser was blocked from fast.com's API (CORS or a blocker): note the reason shown.
+- [ ] 2.26 **Rounds and first byte:** the Fast.com section lists two rounds for direct and for the relay; the two rounds of one side are within about 30% of each other (if not, something else was using the connection); "First byte" rows show a few hundred milliseconds, and the relay's is higher than the direct one by roughly the Worker's extra hop.
+- [ ] 2.27 **Not at the same time:** run the speed test with no other tab loading anything; then open `https://fast.com` and note its number. The speed test's "Your line, direct" is within about 20% of it.
 
 ## 3. Search engines
 
