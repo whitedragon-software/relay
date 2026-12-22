@@ -186,6 +186,16 @@
 //   every browser, not only where the Navigation API can catch it. Not applied in
 //   real-path mode. COOP / COEP headers are stripped like the other relay-origin headers.
 
+// v0.14.0 changes (heavy sites, speed through the relay, captchas)
+// - Upstream requests look like the browser's own: cross-origin Referer is the origin
+//   only, cross-origin CORS requests carry the page's Origin, and a relay address left in a
+//   header value or a host=/origin= query parameter is put back to the real one.
+// - Fingerprinted build files (app.3f9a1c2e.js) are fetched without cookies and cached.
+// - Captcha frames: the site name they report is the EMBEDDING page's (query and POST
+//   body), and the relay button is never drawn over a captcha or another small frame.
+// - URL objects / Trusted Types values given to setAttribute are proxied; Response.url and
+//   xhr.responseURL report the real address.
+
 const SW_PATH = '/__proxy_sw.js';
 const INJECT_PATH = '/__relay_inject.js';
 const SETTINGS_PATH = '/settings';
@@ -227,7 +237,7 @@ const MODE_MAX_SITES = 40;
 // Sites known to need real-path mode (client-side routers that read
 // location.pathname). Offered as one-tap buttons in Settings, never applied
 // automatically.
-const SUGGESTED_REAL_PATH = ['openfront.io', 'poki.com', 'playhop.com', 'crazygames.com', 'github.com', 'bbc.com', 'bbc.co.uk', 'react.dev'];
+const SUGGESTED_REAL_PATH = ['google.com', 'openfront.io', 'poki.com', 'playhop.com', 'crazygames.com', 'github.com', 'bbc.com', 'bbc.co.uk', 'react.dev'];
 const CTX_COOKIE = '__relay_ctx';
 const DEBUG_PATH = '/__relay_debug';
 // OPTIONAL speed switch, OFF by default: hostnames matching this are answered
@@ -279,6 +289,8 @@ const GAME_FRAME_HOSTS = /(^|\.)(poki-gdn\.com|html5\.gamedistribution\.com|itch
 // up to two client-side retries of a game's fetch() on a network error or such a
 // status. A game that fails to load one asset usually stops loading altogether.
 const GAME_RETRY = true;
+// A content hash in the file name: a public build file that never changes under that name.
+const HASHED_ASSET = /[.\-_](?=[a-f]*\d)[0-9a-f]{8,}([.\-](min|chunk))?\.(js|mjs|css|woff2?|ttf)$/i;
 const GAME_ASSET_PATH = /\.(wasm|unityweb|data|bundle|pck|mem|symbols|glb|gltf|ktx2|basis|atlas|skel|fnt|ogg|mp3|wav|m4a|br|gz)$/i;
 
 // ---- IP widget ----------------------------------------------------------------
@@ -1346,7 +1358,7 @@ const HOME_HTML = `<!doctype html>
 
     <footer>
       <span id="originLabel"></span>
-      <span>build v0.13.0 · path-embedded</span>
+      <span>build v0.14.0 · path-embedded</span>
     </footer>
   </div>
 
@@ -4140,6 +4152,13 @@ async function handleRelayRequest(request, env, ctx) {
       cookieHeader = jarCookieHeader(jar, parsedTarget, crossSite, jarCtx.topNav);
     }
 
+    // Fingerprinted build files are public: fetched without cookies, so they can be cached
+    // even on a site that has some (heavy sites load hundreds of them).
+    if (cookieHeader && request.method === 'GET' && /^(script|style|font)$/.test(request.headers.get('Sec-Fetch-Dest') || '') &&
+        HASHED_ASSET.test(parsedTarget.pathname)) {
+      cookieHeader = '';
+    }
+
     // Range requests and HLS/DASH manifests must not go through the blanket
     // edge cache: a cached live playlist is stale within seconds (live video
     // stalls), and a cached FULL body must never answer a Range request (the
@@ -4573,6 +4592,11 @@ function stripProxyFromQuery(parsed, proxyOrigin, pageOrigin) {
     search = search.split(lowerHex(encOrigin)).join(encodeURIComponent(pageOrigin));
     search = search.split(proxyOrigin).join(pageOrigin);
   }
+  // The bare relay hostname as a "which site is this" parameter (maps, widgets, captchas).
+  if (pageOrigin) {
+    const named = new RegExp('([?&](?:host|hostname|domain|origin|referrer|referer|site)=)' + esc(new URL(proxyOrigin).host) + '(?=&|$)', 'gi');
+    search = search.replace(named, (m, p) => p + new URL(pageOrigin).host);
+  }
   if (search === parsed.search) return parsed.href;
   const u = new URL(parsed.href);
   u.search = search;
@@ -4609,7 +4633,7 @@ function recoverRealUrl(headerValue, proxyOrigin) {
   try {
     const u = new URL(headerValue);
     if (u.origin !== proxyOrigin) return null;
-    const embedded = u.pathname.slice(1);
+    const embedded = u.pathname.slice(1) + u.search;   // the query is part of the page's address
     return /^https?:\/\//i.test(embedded) ? embedded : null;
   } catch {
     return null;
@@ -4646,10 +4670,26 @@ function buildUpstreamHeaders(request, proxyOrigin, targetOrigin, pageCtxArg) {
   // media CDNs and CORS allow-lists check; fall back to the target's own
   // origin only when the page can't be determined.
   const pageCtx = pageCtxArg || resolvePageContext(request, proxyOrigin);
-  if (pageCtx.referer) headers.set('Referer', pageCtx.referer);
+  // What a browser sends by default (strict-origin-when-cross-origin): the whole URL to
+  // the same origin, only the origin elsewhere, nothing from https to http.
+  if (pageCtx.referer && !(pageCtx.referer.startsWith('https:') && targetOrigin.startsWith('http:'))) {
+    headers.set('Referer', pageCtx.origin && pageCtx.origin !== targetOrigin ? pageCtx.origin + '/' : pageCtx.referer);
+  }
 
   if (request.headers.get('Origin')) {
     headers.set('Origin', pageCtx.origin || targetOrigin);
+  } else if (pageCtx.origin && pageCtx.origin !== targetOrigin && request.headers.get('Sec-Fetch-Mode') === 'cors') {
+    // To the browser this GET is same-origin (the relay), so it sent no Origin; on the real
+    // site it would have been cross-origin and carried one, which APIs check.
+    headers.set('Origin', pageCtx.origin);
+  }
+
+  // A page that copies its own address into a custom header would name the relay.
+  const relayName = new URL(proxyOrigin).host;
+  for (const [name, value] of [...headers]) {
+    if (name !== 'referer' && name !== 'origin' && value.includes(relayName)) {
+      headers.set(name, replaceRelayOrigin(value, proxyOrigin, pageCtx.origin || targetOrigin));
+    }
   }
 
   // Sec-Fetch-Site describes how the request relates to the PAGE that made it.
@@ -5686,12 +5726,43 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       function relayIsAuthUrl(u) {
         return /^https?:\\/\\/([^\\/?#]*\\.)?(accounts\\.google\\.com|facebook\\.com|facebook\\.net|appleid\\.apple\\.com|login\\.microsoftonline\\.com|login\\.live\\.com|b2clogin\\.com|auth0\\.com|okta\\.com|oktapreview\\.com|onelogin\\.com|github\\.com|discord\\.com|slack\\.com|linkedin\\.com|twitter\\.com|x\\.com|id\\.twitch\\.tv|id\\.atlassian\\.com|auth\\.openai\\.com|accounts\\.spotify\\.com)(\\/|\\?|#|$)/i.test(u);
       }
+      // Inside a captcha frame "the site" is the page that EMBEDS the widget, not the
+      // provider the frame was loaded from. Frames are same-origin under the relay.
+      function relayEmbedderBase() {
+        var own = realBase();
+        try {
+          if (!relayIsCaptchaUrl(own)) return own;
+          var w = window;
+          var p = proxyOrigin + '/';
+          for (var i = 0; i < 4 && w.parent && w.parent !== w; i++) {
+            w = w.parent;
+            var b = w.document.baseURI;
+            if (b.indexOf(p) === 0) {
+              var real = b.slice(p.length);
+              if (real.indexOf('http') === 0 && !relayIsCaptchaUrl(real)) return real;
+            }
+          }
+        } catch (e) {}
+        return own;
+      }
+      // A captcha frame also puts that name in POST bodies (host=...).
+      function relayCaptchaBody(body) {
+        try {
+          if (typeof body !== 'string' || !RELAY_HOST || body.indexOf(RELAY_HOST) === -1) return body;
+          if (!relayIsCaptchaUrl(realBase())) return body;
+          var out = body.split(proxyOrigin + '/http').join('http');
+          out = out.split(encodeURIComponent(proxyOrigin + '/') + 'http').join('http');
+          return out.split(RELAY_HOST).join(new URL(relayEmbedderBase()).host);
+        } catch (e) {
+          return body;
+        }
+      }
       function relayFixCaptchaUrl(abs) {
         try {
           if (!RELAY_HOST || (abs.indexOf(RELAY_HOST) === -1 && abs.indexOf('co=') === -1) || !(relayIsCaptchaUrl(abs) || relayIsAuthUrl(abs))) return abs;
           var q = abs.search(/[?#]/);
           if (q < 0) return abs;
-          var base = new URL(realBase());
+          var base = new URL(relayEmbedderBase());
           var tail = abs.slice(q).replace(/([?&#](?:host|hostname|domain|parent|origin|redirect_uri|redirect_url|app_origin|ancestor_origins)=)([^&#]*)/gi, function(m, pre, val) {
             var dv;
             try { dv = decodeURIComponent(val); } catch (e) { return m; }
@@ -5841,8 +5912,9 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       try {
         Element.prototype.setAttribute = function(name, value) {
           try {
-            if (RELAY_URL_ATTR_NAMES[name] && typeof value === 'string') {
-              value = toProxied(value);
+            // URL objects and Trusted Types values (Google's apps) are not strings.
+            if (RELAY_URL_ATTR_NAMES[name] && value !== null && (typeof value === 'string' || typeof value === 'object')) {
+              value = toProxied(String(value));
             }
           } catch (e) {}
           return relayNativeSetAttr.call(this, name, value);
@@ -5967,6 +6039,11 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
 
       function relayEnsurePanel() {
         if (document.getElementById('__relay_debug_toggle')) return;
+        // Never draw over a captcha or another small frame: the button would cover the
+        // checkbox or the puzzle the person has to use.
+        try {
+          if (window.top !== window && (window.innerWidth < 500 || window.innerHeight < 300 || relayIsCaptchaUrl(realBase()))) return;
+        } catch (e) {}
 
         var toggle = document.createElement('button');
         toggle.id = '__relay_debug_toggle';
@@ -5990,7 +6067,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         panel.innerHTML =
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' +
           'padding:6px 8px;background:#1a1a1a;border-bottom:1px solid #333;position:sticky;top:0;">' +
-          '<span style="color:#ccc;">relay v0.13.0 \u2014 failed requests</span>' +
+          '<span style="color:#ccc;">relay v0.14.0 \u2014 failed requests</span>' +
           '<span style="display:flex;gap:6px 10px;align-items:center;flex-wrap:wrap;">' +
           '<button id="__relay_debug_ip" title="Show your IP and the IP sites see" style="background:none;border:1px solid #444;' +
           'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;">IP</button>' +
@@ -6717,6 +6794,10 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
           var method = (init && init.method) || (input && input.method) || 'GET';
           var originalForLog = typeof input === 'string' ? input :
             (input && (input.url || input.href)) || '';
+          if (init && typeof init.body === 'string') {
+            var cb = relayCaptchaBody(init.body);
+            if (cb !== init.body) init = Object.assign({}, init, { body: cb });
+          }
           var prepared;
           try {
             if (typeof input === 'string') {
@@ -6798,8 +6879,23 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
               relayLogFailure(xhr.__relayMethod || '?', xhr.__relayUrl || '?', xhr.status || 'ERR', xhrNote);
             }
           });
+          if (arguments.length) arguments[0] = relayCaptchaBody(arguments[0]);
           return origSend.apply(this, arguments);
         };
+      } catch (e) {}
+
+      // Apps compare and resolve against response.url / xhr.responseURL: report the real one.
+      try {
+        [[window.Response, 'url'], [window.XMLHttpRequest, 'responseURL']].forEach(function(p) {
+          if (!p[0]) return;
+          var d = Object.getOwnPropertyDescriptor(p[0].prototype, p[1]);
+          if (!d || !d.get) return;
+          Object.defineProperty(p[0].prototype, p[1], {
+            get: function() { return fromProxied(d.get.call(this)); },
+            configurable: true,
+            enumerable: d.enumerable
+          });
+        });
       } catch (e) {}
 
       // Search results (Bing, Google, etc.) very commonly open a result via

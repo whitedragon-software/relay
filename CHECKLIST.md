@@ -1,4 +1,4 @@
-# Relay test checklist (v0.13.0)
+# Relay test checklist (v0.14.0)
 
 `RELAY` = your relay's address, for example `https://relay.whitedragon-dev.com`.
 A site is opened as `RELAY/https://site.com`.
@@ -17,7 +17,7 @@ is not proof of a relay fault: compare it with the same site opened directly.
 ## 0. Is it alive and configured (2 min)
 
 - [ ] 0.1 `RELAY/__relay_health` shows `{"ok":true}`, also when signed out with a password set.
-- [ ] 0.2 The homepage footer says `build v0.13.0`; the header has one **Settings** button.
+- [ ] 0.2 The homepage footer says `build v0.14.0`; the header has one **Settings** button.
 - [ ] 0.3 The address field accepts `example.com` (no `https://`) and opens it.
 - [ ] 0.4 `RELAY/https://gitbub.com` (typo) shows the relay's styled error page, not Cloudflare's.
 - [ ] 0.5 `RELAY/https://127.0.0.1/`, `/https://localhost/` and `/https://169.254.169.254/` each show "Address not allowed" (403).
@@ -213,6 +213,15 @@ For each: does it load, does navigation inside it work, does the panel show erro
 - [ ] 12.2 Two real-path sites open at once, then reload the older tab: it may land on the wrong site (the shared context cookie).
 - [ ] 12.3 A game or SDK that reads `location.hostname` of its own document, or `location.ancestorOrigins`, refuses to run (CrazyGames' block, the Yandex SDK).
 - [ ] 12.4 Firefox / older Safari: the navigation guard is inactive (no Navigation API), so a script assigning `location` to the real site can leave the relay.
+
+---
+
+## 13. Heavy sites and captchas (v0.14.0)
+
+- [ ] 13.1 With `google.com` on real path, `RELAY/https://www.google.com/maps`: tiles draw; drag, zoom, search a place, get directions; Back works. Turn it off again and check that search still works.
+- [ ] 13.2 Reload a heavy site (`https://react.dev`, `https://excalidraw.com`): hashed `.js`/`.css` files come from cache on the second load.
+- [ ] 13.3 reCAPTCHA, hCaptcha and Turnstile demos (5.1–5.3): the whole widget is visible, no `relay` button over it, the image puzzle opens and can be submitted.
+- [ ] 13.4 hCaptcha demo, Network tab: `getcaptcha` / `checksiteconfig` name the demo site in `host=`, not your relay.
 
 ---
 

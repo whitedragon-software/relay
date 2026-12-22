@@ -88,8 +88,8 @@ normally. Bare domains work too (`/example.com` assumes `https://`). Old
 mode (the address contains the site: `relay/https://site.com`) unless you
 switched it to real-path mode in Settings.
 
-**Which version is live:** the homepage footer shows `build v0.13.0 ·
-path-embedded`, and the diagnostic panel header shows `relay v0.13.0 — failed
+**Which version is live:** the homepage footer shows `build v0.14.0 ·
+path-embedded`, and the diagnostic panel header shows `relay v0.14.0 — failed
 requests`. (Before v0.9.0 the panel header never actually rendered — the
 injected script was syntactically dead from v0.5.0 to v0.8.0; see
 `CHANGELOG.md`.) If you don't see v0.13.0, you're testing an old deploy.
@@ -143,7 +143,7 @@ sites that render nothing or crash in original mode — typically client-side ap
 whose router reads `location.pathname` (Poki renders a blank page in original
 mode; GitHub, BBC and react.dev misbehave). See *Real-path mode* below. You
 switch a site in Settings: type it in the field and press **Use real path**, or
-tap one of the suggestions (`openfront.io`, `poki.com`, `playhop.com`, `crazygames.com`,
+tap one of the suggestions (`google.com`, `openfront.io`, `poki.com`, `playhop.com`, `crazygames.com`,
 `github.com`, `bbc.com`, `bbc.co.uk`, `react.dev`), then reload the site. Each
 listed site has a **Use original** button that takes it back. The choice is
 remembered **per site, in this browser**: it is stored in one `__relay_rp`
@@ -804,6 +804,14 @@ sites, where routers read the real path. Debug mode still logs any navigation th
 the relay (`NAVGUARD`); if a Google page still escapes, press **Copy** in the panel right
 after and send it with the browser name.
 
+**Heavy sites and captchas (v0.14.0).** For Google Maps, switch `google.com` to real path in
+Settings. Upstream requests carry the `Referer` and `Origin` a browser would send to the real
+site, and fingerprinted build files are cached without cookies. Captcha frames report the
+embedding page's hostname and are never covered by the relay button. The relay cannot change
+what a provider sees of the network itself: requests leave from Cloudflare addresses, with
+Cloudflare's TLS fingerprint and its `CF-Worker` header, so some sites will still challenge or
+block it.
+
 **Real-path mode.** Sites whose client-side router reads `location.pathname`
 (Next.js, React Router, GitHub's React apps, Poki) cannot work under a
 path-embedded scheme: they see `/https://host/page` instead of `/page`, fail to
@@ -826,7 +834,7 @@ Two constants near the top of `_worker.js` belong to it:
 
 ```js
 const MODE_COOKIE = '__relay_rp';
-const SUGGESTED_REAL_PATH = ['openfront.io', 'poki.com', 'playhop.com', 'crazygames.com', 'github.com', 'bbc.com', 'bbc.co.uk', 'react.dev'];
+const SUGGESTED_REAL_PATH = ['google.com', 'openfront.io', 'poki.com', 'playhop.com', 'crazygames.com', 'github.com', 'bbc.com', 'bbc.co.uk', 'react.dev'];
 ```
 
 `SUGGESTED_REAL_PATH` only fills the one-tap buttons in Settings; nothing is
@@ -951,7 +959,7 @@ The full, tiered checklist — ordinary sites, search, logins, captchas, streami
 downloads, complex apps, storage isolation, games and multiplayer, privacy and known
 limits — is in `CHECKLIST.md`. This is the short version.
 
-1. Homepage loads; footer shows `build v0.13.0 · path-embedded`; the header has
+1. Homepage loads; footer shows `build v0.14.0 · path-embedded`; the header has
    a single **Settings** button (with no password the page says so).
 2. `/https://example.com`: page renders, link clicks stay on the relay.
 3. DuckDuckGo search: result links show the relay prefix on hover and stay on

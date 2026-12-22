@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.14.0
+
+### Added
+- `google.com` is a one-tap real-path suggestion: Google Maps reads `location.pathname`, so it
+  needs real-path mode. It is never switched automatically.
+
+### Changed
+- Upstream requests match what the browser would send to the real site: a cross-origin
+  `Referer` is the origin only (none from https to http); a cross-origin CORS `GET` carries the
+  page's `Origin`; a relay address copied into a custom header, or the relay hostname in a
+  `host=` / `domain=` / `origin=` / `referrer=` / `site=` query parameter, is put back to the
+  real one. The `Referer` now keeps the page's query string.
+- Speed: scripts, styles and fonts with a content hash in the file name (`app.3f9a1c2e.js`) are
+  fetched without cookies, so they are cached even on sites that set cookies.
+
+### Fixed
+- Captcha frames report the embedding page's hostname, in URLs and in POST bodies; a nested
+  widget URL used to get the captcha provider's own name, or keep the relay's.
+- The `relay` button is no longer drawn over captcha frames or other small frames.
+- URL objects and Trusted Types values passed to `setAttribute` skipped the relay.
+- `Response.url` and `xhr.responseURL` reported the relay address.
+
 ## v0.13.0
 
 ### Added
