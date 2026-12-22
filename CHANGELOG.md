@@ -577,6 +577,7 @@
   rounds, so a drifting connection no longer favours the one measured first, and the median time
   to first byte is reported for both. Checked against mock servers capped at 80 and 40 Mbit/s: it
   read 80.2 and 40.2.
+- Speed test result tables collapsed their label column into one letter per line when a value was long (a rate with a failure note). The label column keeps a real width and never breaks inside a word; the value column wraps instead (word-break: break-word on table cells made the minimum width of a label one character).
 
 ## v0.12.0
 
