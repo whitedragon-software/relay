@@ -1983,9 +1983,14 @@ function speedPage() {
   label { display:inline-flex; align-items:center; gap:6px; font-size:14px; margin:0 14px 6px 0; }
   textarea, input[type=text] { width:100%; border:1px solid var(--border); background:var(--surface); color:var(--text); border-radius:4px; padding:10px 12px; font-size:14px; font-family:ui-monospace,monospace; }
   table { width:100%; border-collapse:collapse; font-size:13px; margin:6px 0 4px; }
-  td, th { text-align:left; padding:7px 6px; border-bottom:1px solid var(--border); vertical-align:top; word-break:break-word; }
+  td, th { text-align:left; padding:7px 6px; border-bottom:1px solid var(--border); vertical-align:top; overflow-wrap:break-word; }
   th { color:var(--text-dim); font-weight:500; font-size:12px; }
   td.num, th.num { text-align:right; white-space:nowrap; font-family:ui-monospace,monospace; }
+  /* The two-column result tables (label, value): a long value (a rate with a failure note) used to
+     take the whole width and squeeze the label into a one-letter column. The label keeps a real
+     width and never breaks inside a word; the value may wrap. The sites table keeps its nowrap numbers. */
+  #rLat td:first-child, #rXfer td:first-child, #rProxy td:first-child, #rWs td:first-child { width:48%; min-width:12ch; word-break:normal; overflow-wrap:normal; }
+  #rLat td.num, #rXfer td.num, #rProxy td.num, #rWs td.num { white-space:normal; overflow-wrap:anywhere; }
   .status { font-family:ui-monospace,monospace; font-size:13px; color:var(--text-dim); min-height:20px; margin-top:10px; }
   .bar { height:4px; background:var(--border); border-radius:2px; overflow:hidden; margin-top:8px; }
   .bar > div { height:100%; width:0; background:var(--accent); transition:width .2s; }
