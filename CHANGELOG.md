@@ -21,6 +21,15 @@
 - The `relay` button is no longer drawn over captcha frames or other small frames.
 - URL objects and Trusted Types values passed to `setAttribute` skipped the relay.
 - `Response.url` and `xhr.responseURL` reported the relay address.
+- reCAPTCHA on Google's "unusual traffic" page: ticking the box opened no puzzle. The page and
+  the widget are on the same real site, so their messages reported the relay's origin while
+  reCAPTCHA expected `https://www.google.com`. Messages to or from a captcha frame now always
+  report the real origin.
+- Game frames lost fullscreen, autoplay or gamepad access when the portal's `<iframe allow>`
+  named real origins; the origins are removed (the feature then applies to the frame's own
+  address), in served HTML and in script-created frames.
+- Settings → Browsing mode has a **Set up Poki, PlayHop and CrazyGames** button that switches the
+  three portals to real path in one tap.
 
 ## v0.13.0
 

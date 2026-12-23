@@ -225,6 +225,11 @@ For each: does it load, does navigation inside it work, does the panel show erro
 
 ---
 
+- [ ] 13.5 Google's "unusual traffic" page: ticking "I'm not a robot" opens the puzzle or passes. If it passes but the page comes back, Google is blocking the relay's Cloudflare address.
+- [ ] 13.6 Settings → **Set up Poki, PlayHop and CrazyGames**, then open a game on each: it loads, fullscreen and sound work, a gamepad works if you have one.
+
+---
+
 ### What to send me when something fails
 
 1. The item number (for example `7.5`).

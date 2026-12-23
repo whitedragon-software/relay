@@ -812,6 +812,10 @@ what a provider sees of the network itself: requests leave from Cloudflare addre
 Cloudflare's TLS fingerprint and its `CF-Worker` header, so some sites will still challenge or
 block it.
 
+**Game portals.** Settings → **Set up Poki, PlayHop and CrazyGames** switches the three portals
+to real path in one tap. Origins named in an iframe's `allow` list are removed so game frames
+keep fullscreen, autoplay and gamepad access.
+
 **Real-path mode.** Sites whose client-side router reads `location.pathname`
 (Next.js, React Router, GitHub's React apps, Poki) cannot work under a
 path-embedded scheme: they see `/https://host/page` instead of `/page`, fail to

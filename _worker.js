@@ -3071,6 +3071,7 @@ function settingsPage(o) {
   const NOTES = {
     real: 'Saved. That site now opens in real-path mode — reload it.',
     original: 'Saved. That site now opens in original mode — reload it.',
+    games: 'Saved. Poki, PlayHop and CrazyGames now open in real-path mode — reload them.',
     invalid: 'That does not look like a site address (try poki.com).',
     'debug-on': 'Debug bar is on for 24 hours.',
     'debug-off': 'Debug bar is off.',
@@ -3249,6 +3250,7 @@ function settingsPage(o) {
         <div class="field"><input name="site" placeholder="poki.com" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="url"><button type="submit">Use real path</button></div>
       </form>
       ${suggestions ? '<p class="sub" style="margin-top:14px">Sites known to need real path:</p><div class="chips">' + suggestions + '</div>' : ''}
+      <div class="actions">${form('mode_games', {}, 'Set up Poki, PlayHop and CrazyGames')}</div>
     </section>
 
     <section>
@@ -3832,6 +3834,12 @@ async function handleRelayRequest(request, env, ctx) {
             // A stale real-path context would otherwise keep re-routing bare paths.
             headers.append('Set-Cookie', CTX_COOKIE + '=; Path=/; Max-Age=0; Secure; SameSite=Lax');
           }
+        } else if (action === 'mode_games') {
+          const portals = ['poki.com', 'playhop.com', 'crazygames.com'];
+          const next = rpHosts.filter((h) => !portals.includes(h)).concat(portals).slice(-MODE_MAX_SITES);
+          headers.append('Set-Cookie', modeCookieHeader(next));
+          headers.append('Set-Cookie', CTX_COOKIE + '=; Path=/; Max-Age=0; Secure; SameSite=Lax');
+          note = 'games';
         } else if (/^(rtc|keep|iso|ads)_(on|off)$/.test(action)) {
           const pm = /^(rtc|keep|iso|ads)_(on|off)$/.exec(action);
           const cur = getPrivFlags(request);
@@ -4518,6 +4526,7 @@ async function handleRelayRequest(request, env, ctx) {
       .on('script[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
       .on('link[href]', new AttrRewriter('href', baseUrl, proxyOrigin))
       .on('iframe[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
+      .on('iframe[allow]', new AllowRewriter())
       .on('video[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
       .on('video[poster]', new AttrRewriter('poster', baseUrl, proxyOrigin))
       .on('audio[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
@@ -5085,6 +5094,19 @@ function resolveAndProxy(value, baseUrl, proxyOrigin) {
     return proxify(abs, proxyOrigin);
   } catch {
     return null;
+  }
+}
+
+// Server-side twin of relayCleanAllow (see the injected script).
+function cleanAllow(v) {
+  return String(v).split(';').map((part) => {
+    const t = part.trim();
+    return t.includes("'none'") ? t : t.split(/\s+/)[0];
+  }).filter(Boolean).join('; ');
+}
+class AllowRewriter {
+  element(el) {
+    el.setAttribute('allow', cleanAllow(el.getAttribute('allow') || ''));
   }
 }
 
@@ -5890,6 +5912,27 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         return url;
       }
 
+      // An iframe's allow list that names origins ("autoplay https://games.example") denies the
+      // feature here, because the frame's origin is the relay. Keep the feature names only:
+      // that means "the frame's own src", which is what the list meant. 'none' stays.
+      function relayCleanAllow(v) {
+        return String(v).split(';').map(function(part) {
+          var t = part.trim();
+          return t.indexOf("'none'") !== -1 ? t : t.split(' ')[0];
+        }).filter(function(t) { return t; }).join('; ');
+      }
+      try {
+        var relayAllowDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'allow');
+        if (relayAllowDesc && relayAllowDesc.set) {
+          Object.defineProperty(HTMLIFrameElement.prototype, 'allow', {
+            get: relayAllowDesc.get,
+            set: function(v) { relayAllowDesc.set.call(this, relayCleanAllow(v)); },
+            configurable: true,
+            enumerable: relayAllowDesc.enumerable
+          });
+        }
+      } catch (e) {}
+
       var RELAY_URL_ATTR_NAMES = { href: 1, src: 1, action: 1, formaction: 1, data: 1, poster: 1 };
       // The getters below hand the page the REAL url (so frameworks find no mismatch). That
       // is wrong at one moment: inside a click / key / submit handler, page code very often
@@ -5912,6 +5955,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       try {
         Element.prototype.setAttribute = function(name, value) {
           try {
+            if (name === 'allow' && this.tagName === 'IFRAME') value = relayCleanAllow(value);
             // URL objects and Trusted Types values (Google's apps) are not strings.
             if (RELAY_URL_ATTR_NAMES[name] && value !== null && (typeof value === 'string' || typeof value === 'object')) {
               value = toProxied(String(value));
@@ -7251,7 +7295,11 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
                 var rest = b.slice(pfx.length);
                 if (!/^https?:\\/\\//i.test(rest)) return o;
                 var realOrigin = new URL(rest).origin;
-                if (realOrigin === new URL(realBase()).origin) return o;
+                // Same real site: keep the relay origin (what location.origin says) - except when a
+                // captcha is one of the two ends. It checks the REAL origin it was given (co=),
+                // also when the page is on the provider's own site (Google's "unusual traffic"
+                // page with reCAPTCHA): with the relay origin the puzzle never opened.
+                if (realOrigin === new URL(realBase()).origin && !relayIsCaptchaUrl(rest) && !relayIsCaptchaUrl(realBase())) return o;
                 return relayVirtualOrigin(realOrigin);
               } catch (e) {
                 return o;
