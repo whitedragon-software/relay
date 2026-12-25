@@ -1,0 +1,83 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Relay documentation</title>
+<link href="https://fonts.googleapis.com/css2?family=Space+Grotesk:wght@400;500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet">
+<style>
+:root{--bg:#fff;--soft:#f5f6f8;--line:#e2e4e9;--ink:#12141a;--dim:#5d626e;--acc:#2547f4;color-scheme:light dark}
+@media (prefers-color-scheme:dark){:root{--bg:#0a0b0e;--soft:#14161b;--line:#272a32;--ink:#eef0f4;--dim:#9096a3;--acc:#7b95ff}}
+*{box-sizing:border-box}html{scroll-behavior:smooth;scroll-padding-top:24px}
+body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.65 'Space Grotesk',system-ui,sans-serif}
+a{color:var(--acc)}code,pre,.mono{font-family:'JetBrains Mono',ui-monospace,monospace;font-size:.88em}
+code{background:var(--soft);border:1px solid var(--line);border-radius:4px;padding:1px 5px;overflow-wrap:anywhere}
+pre{background:var(--soft);border:1px solid var(--line);border-radius:10px;padding:14px 16px;overflow-x:auto}pre code{border:0;padding:0}
+.page{display:grid;grid-template-columns:220px minmax(0,1fr);gap:56px;max-width:1080px;margin:0 auto;padding:40px 24px 96px}
+nav{position:sticky;top:24px;align-self:start;display:flex;flex-direction:column;gap:2px}
+nav b{margin-bottom:10px;letter-spacing:.14em;text-transform:uppercase;font-size:13px}
+nav a{color:var(--dim);text-decoration:none;padding:5px 10px;border-left:2px solid var(--line)}nav a:hover{color:var(--ink);border-color:var(--acc)}
+h1{font-size:clamp(36px,6vw,62px);line-height:1.02;letter-spacing:-.03em;margin:0 0 18px}
+h2{font-size:26px;letter-spacing:-.015em;margin:64px 0 12px;padding-top:24px;border-top:1px solid var(--line)}
+h3{font-size:17px;margin:28px 0 4px}
+.lead{font-size:19px;color:var(--dim);max-width:56ch}
+.trace{display:grid;grid-template-columns:auto 1fr auto 1fr auto;align-items:center;margin:36px 0;padding:26px;background:var(--soft);border-radius:14px}
+.node{text-align:center}.node i{display:block;width:14px;height:14px;margin:0 auto 8px;background:var(--acc)}
+.wire{height:2px;background:var(--line);position:relative;top:-14px}
+.wire::after{content:"";position:absolute;top:-3px;width:8px;height:8px;border-radius:50%;background:var(--acc);animation:go 2.6s linear infinite}
+@keyframes go{from{left:0}to{left:calc(100% - 8px)}}@media (prefers-reduced-motion:reduce){.wire::after{animation:none;left:50%}}
+table{width:100%;border-collapse:collapse}td,th{text-align:left;vertical-align:top;padding:10px 12px 10px 0;border-bottom:1px solid var(--line)}
+th{font-size:13px;color:var(--dim)}
+.note{border-left:3px solid var(--acc);background:var(--soft);padding:12px 16px;border-radius:0 10px 10px 0}
+@media (max-width:760px){.page{grid-template-columns:minmax(0,1fr);gap:24px}nav{position:static;flex-direction:row;flex-wrap:wrap}nav b{width:100%}nav a{border:1px solid var(--line);border-radius:6px}.trace{padding:18px 12px}}
+</style>
+</head>
+<body>
+<div class="page">
+<nav><b>relay</b><a href="#start">Deploy</a><a href="#use">Using it</a><a href="#modes">Browsing modes</a><a href="#games">Games &amp; captchas</a><a href="#speed">Speed test</a><a href="#fix">Troubleshooting</a><a href="#limits">Limits</a><a href="https://github.com/whitedragon-software/relay">GitHub ↗</a></nav>
+<main>
+<h1>Route any address through your own domain.</h1>
+<p class="lead">Relay is a single-file Cloudflare Worker. Links, forms, cookies, logins, WebSockets and in-app navigation stay on your address. Version 0.14.0.</p>
+<div class="trace" aria-label="Your browser talks to the relay, which talks to the site"><div class="node"><i></i>you</div><div class="wire"></div><div class="node"><i></i>relay</div><div class="wire"></div><div class="node"><i></i>site</div></div>
+<pre><code>https://relay.example.workers.dev/https://example.com/page?x=1</code></pre>
+
+<h2 id="start">Deploy</h2>
+<p>Use the button, or deploy from the folder that holds <code>_worker.js</code> and <code>wrangler.jsonc</code>.</p>
+<p><a href="https://deploy.workers.cloudflare.com/?url=https://github.com/whitedragon-software/relay"><img src="https://deploy.workers.cloudflare.com/button" alt="Deploy to Cloudflare"></a></p>
+<pre><code>npx wrangler deploy --dry-run --outdir dist   # check
+npx wrangler deploy                           # publish
+npx wrangler secret put PASSWORD              # require a login</code></pre>
+<p class="note">Without <code>PASSWORD</code>, anyone who knows the address can use your relay.</p>
+
+<h2 id="use">Using it</h2>
+<p>Open the homepage and type an address. Everything about the relay itself is on <code>/settings</code>.</p>
+<table><tr><th>Setting</th><th>What it does</th></tr>
+<tr><td>Browsing mode</td><td>Original or real path, chosen per site.</td></tr>
+<tr><td>Privacy and sign-ins</td><td>WebRTC protection, keep sign-ins, isolate site storage, allow game ads.</td></tr>
+<tr><td>Cookie jar / Import</td><td>See, clear or import a site’s cookies. Imported cookies are as sensitive as a password.</td></tr>
+<tr><td>Debug bar</td><td>Adds the <code>relay</code> button: failed requests, IP, speed, mode, copy report.</td></tr></table>
+
+<h2 id="modes">Browsing modes</h2>
+<h3>Original (default)</h3><p>The site’s address is part of the path, so relative files load correctly.</p>
+<h3>Real path</h3><p>The address bar shows the site’s own path. Use it for apps that stay blank or crash, such as Google Maps (<code>google.com</code>), Poki and GitHub. A copied address bar will not work as a link; use the panel’s <b>Link</b> button.</p>
+
+<h2 id="games">Games and captchas</h2>
+<p><b>Set up Poki, PlayHop and CrazyGames</b> in Settings switches the three portals to real path. Ad requests are refused on game sites so games start quickly; allow them if a game waits for an ad.</p>
+<p>Captcha widgets are told the real site name. Whether a solve is accepted is up to the provider, which also judges the network: Relay requests come from Cloudflare addresses.</p>
+
+<h2 id="speed">Speed test</h2>
+<p><code>/speedtest</code> measures latency, download, upload, Fast.com servers directly and through the relay, sites and WebSockets. Close other heavy tabs while it runs.</p>
+
+<h2 id="fix">Troubleshooting</h2>
+<table><tr><th>You see</th><th>Try</th></tr>
+<tr><td>Blank page or “client-side exception”</td><td>Switch the site to real path, then reload.</td></tr>
+<tr><td>“Unusual traffic” page again after solving</td><td>The provider is blocking the relay’s address. Use another service or open the site directly.</td></tr>
+<tr><td>Sign-in loops or is refused</td><td>Sign in directly, then use Import cookies.</td></tr>
+<tr><td>Something else</td><td>Turn on the debug bar, repeat the step, press <b>Copy</b> in the panel.</td></tr></table>
+
+<h2 id="limits">Limits</h2>
+<p>All sites share the relay’s origin, so treat it as one browser profile and use throwaway accounts. DRM video, passkeys and sites that lock themselves to their real hostname do not work. See <code>README.md</code> for the full list.</p>
+</main>
+</div>
+</body>
+</html>

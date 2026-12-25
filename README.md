@@ -8,13 +8,19 @@ navigation stay on the relay instead of escaping to the real site.
 https://relay.<username>.workers.dev/https://example.com/page?x=1
 ```
 
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/whitedragon-software/relay)
+
+> The button deploys what is in [the repository](https://github.com/whitedragon-software/relay).
+> Set the `PASSWORD` secret right after deploying. A readable documentation page is in
+> [`docs/index.html`](docs/index.html).
+
 - `_worker.js`: the Worker. Single file, no build step, no dependencies.
 - `wrangler.jsonc`: deploy config — Worker name `relay`, entry point `_worker.js`.
 - `README.md`: this file.
 - `CHANGELOG.md`: what changed in each version.
 - `CHECKLIST.md`: the full tiered test checklist, from ordinary sites to complex ones.
 - `archive/`: previous versions of the worker, kept for reference.
-- `docs/`: screenshots used in this README.
+- `docs/`: the documentation page (`index.html`) and screenshots used here.
 
 ---
 

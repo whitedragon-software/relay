@@ -7192,13 +7192,84 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       // touches them via iframe.contentWindow.
       // Rewriting targetOrigin to '*' trades away the origin check the page
       // author intended, for correctness of delivery.
+      // WHO SENT IT. The browser takes a message's source (and origin) from the script that
+      // calls the native postMessage. A wrapper therefore made every cross-frame message look
+      // as if the RECEIVING window had sent it: reCAPTCHA ("Could not connect to the
+      // reCAPTCHA service"), game portals and sign-in frames check event.source and gave up.
+      // So each window has its own tiny sender, and the wrapper calls the native method
+      // through the sender of whichever window is really calling.
+      try {
+        Object.defineProperty(window, '__relaySend', {
+          value: function(native, target, args) { return native.apply(target, args); },
+          configurable: true
+        });
+      } catch (e) {}
+      function relayWindows() {
+        var out = [];
+        function add(w, depth) {
+          out.push(w);
+          if (depth > 3) return;
+          try {
+            for (var i = 0; i < w.frames.length && out.length < 40; i++) add(w.frames[i], depth + 1);
+          } catch (e) {}
+        }
+        try { add(window.top, 0); } catch (e) { add(window, 0); }
+        return out;
+      }
+      function relayFindSender(caller, target, targetOrigin) {
+        var list = relayWindows();
+        var i;
+        // 1. the realm of the calling function (not available for strict or top-level code)
+        if (typeof caller === 'function') {
+          for (i = 0; i < list.length; i++) {
+            try { if (caller instanceof list[i].Function) return list[i]; } catch (e) {}
+          }
+        }
+        // 2. the script or page at the top of the call stack
+        var lines = String(new Error().stack || '').split(String.fromCharCode(10));
+        for (var k = 0; k < lines.length; k++) {
+          var at = lines[k].indexOf(proxyOrigin);
+          if (at < 0 || lines[k].indexOf('__relay_inject') >= 0) continue;
+          var url = lines[k].slice(at);
+          if (url.charAt(url.length - 1) === ')') url = url.slice(0, -1);
+          url = url.slice(0, url.lastIndexOf(':'));
+          url = url.slice(0, url.lastIndexOf(':'));
+          var found = null;
+          for (i = 0; i < list.length; i++) {
+            try {
+              var w = list[i];
+              var mine = w.location.href.split('#')[0] === url;
+              var sc = w.document.scripts;
+              for (var j = 0; !mine && j < sc.length; j++) mine = sc[j].getAttribute('src') !== null && relayNativeGetAttr.call(sc[j], 'src') === url;
+              if (mine) { found = w; if (w !== target) return w; }
+            } catch (e) {}
+          }
+          if (found) return found;
+          break;
+        }
+        // 3. a message naming a REAL origin goes across frames, never to itself
+        try {
+          if (targetOrigin !== '*' && targetOrigin !== '/' && targetOrigin !== proxyOrigin) {
+            if (target.parent !== target) return target.parent;
+            if (target.frames.length === 1) return target.frames[0];
+          }
+        } catch (e) {}
+        return null;
+      }
       function relayPatchPostMessage(w) {
         try {
           if (!w || w.__relayPM) return;
           var orig = w.postMessage;
           if (typeof orig !== 'function') return;
-          var wrapped = function(message, targetOrigin) {
+          var wrapped = function relayPost(message, targetOrigin) {
             var args = Array.prototype.slice.call(arguments);
+            var sender = null;
+            try {
+              var named = args[1] && typeof args[1] === 'object' ? args[1].targetOrigin : args[1];
+              var caller = null;
+              try { caller = wrapped.caller; } catch (x) {}
+              sender = relayFindSender(caller, w, typeof named === 'string' ? named : '/');
+            } catch (x) {}
             try {
               var t = args[1];
               if (typeof t === 'string' && t !== '*') {
@@ -7207,6 +7278,9 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
                 args[1] = Object.assign({}, t, { targetOrigin: '*' });
               }
             } catch (e) {}
+            if (sender && sender !== w) {
+              try { if (sender.__relaySend) return sender.__relaySend(orig, w, args); } catch (x) {}
+            }
             return orig.apply(w, args);
           };
           Object.defineProperty(w, '__relayPM', { value: true });
