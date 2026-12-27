@@ -37,10 +37,19 @@ h2{font-size:clamp(30px,4.5vw,46px);letter-spacing:-.03em;line-height:1.1;margin
 .grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:16px}
 .card{background:linear-gradient(180deg,var(--panel),transparent);border:1px solid var(--line);border-radius:16px;padding:26px;transition:border-color .2s,transform .2s}
 .card:hover{border-color:var(--acc);transform:translateY(-3px)}.card h3{margin:0 0 6px;font-size:19px}.card p{margin:0;color:var(--dim)}
-.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:40px}
+.two{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(300px,100%),1fr));gap:40px}
 pre{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:22px;overflow-x:auto;margin:0;line-height:2}pre span{color:var(--dim)}
 details{border-bottom:1px solid var(--line);padding:18px 0}summary{cursor:pointer;font-weight:500;font-size:18px}details p{color:var(--dim);margin:10px 0 0;max-width:70ch}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:16px;padding:0 24px 72px;text-align:center}.stats b{display:block;font-size:clamp(28px,4vw,44px);letter-spacing:-.03em}.stats span{color:var(--dim);font-size:14px}
+.spot{display:grid;grid-template-columns:1fr 1fr;gap:56px;align-items:center}.spot+.spot{margin-top:96px}
+.mock{background:var(--panel);border:1px solid var(--line);border-radius:16px;padding:22px;box-shadow:0 30px 90px -40px rgba(79,224,192,.4)}
+.row{display:flex;justify-content:space-between;align-items:center;gap:12px;padding:14px 0;border-bottom:1px solid var(--line)}.row:last-child{border:0}.row small{display:block;color:var(--dim)}
+.sw{flex:none;width:40px;height:22px;border-radius:99px;background:var(--line);position:relative}.sw::after{content:"";position:absolute;width:16px;height:16px;border-radius:50%;background:var(--ink);top:3px;left:3px}.sw.on{background:var(--acc)}.sw.on::after{left:21px}
+.seg{display:inline-flex;border:1px solid var(--line);border-radius:99px;padding:4px;margin-bottom:18px}.seg button{border:0;background:none;color:var(--dim);font:inherit;font-size:14px;padding:7px 16px;border-radius:99px;cursor:pointer}.seg button[aria-pressed=true]{background:var(--ink);color:var(--bg)}
+.mock .url{display:block;margin:0 0 14px;padding:12px}
+.copy{margin-top:12px;background:none;color:var(--ink);font:inherit;cursor:pointer}
 footer{border-top:1px solid var(--line);padding:40px 0;color:var(--dim);font-size:14px}footer .w{display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap}
+@media(max-width:800px){.spot{grid-template-columns:1fr;gap:28px}.spot+.spot{margin-top:64px}.stats{grid-template-columns:1fr 1fr}}
 @media(max-width:640px){header a:not(.btn){display:none}.flow{padding:32px 14px;gap:6px}.n{padding:10px}.n small{display:none}.hero{padding-top:72px}}
 </style>
 </head>
@@ -56,6 +65,18 @@ footer{border-top:1px solid var(--line);padding:40px 0;color:var(--dim);font-siz
     <div class="flow"><div class="n">You<small>your browser</small></div><div class="l"></div><div class="n">Relay<small>your Worker</small></div><div class="l"></div><div class="n">Site<small>anywhere</small></div></div>
   </div>
 </div>
+<div class="stats w"><div><b>1</b><span>file to deploy</span></div><div><b>0</b><span>build steps</span></div><div><b>0</b><span>dependencies</span></div><div><b>0</b><span>databases</span></div></div>
+<section><div class="w">
+  <div class="spot">
+    <div><h2>Two ways to browse.</h2><p class="lead">Original mode keeps the full site address in yours. Real path shows the site’s own path, for apps that need it. You choose per site.</p></div>
+    <div class="mock"><div class="seg" role="group" aria-label="Browsing mode"><button type="button" aria-pressed="true" data-u="relay.yourdomain.com/https://github.com/search?q=relay" data-t="The target sits in the path, so relative files load naturally.">Original</button><button type="button" aria-pressed="false" data-u="relay.yourdomain.com/search?q=relay" data-t="Client-side apps see the path they expect.">Real path</button></div>
+      <div class="url" id="mu">relay.yourdomain.com/https://github.com/search?q=relay</div><p class="lead" style="margin:0;font-size:15px" id="mt">The target sits in the path, so relative files load naturally.</p></div>
+  </div>
+  <div class="spot">
+    <div class="mock" aria-label="Illustration of the settings page"><div class="row"><div>WebRTC protection<small>Keeps your address out of peer connections</small></div><i class="sw on"></i></div><div class="row"><div>Keep sign-ins<small>Stay signed in after a restart</small></div><i class="sw on"></i></div><div class="row"><div>Isolate site storage<small>Sites cannot read each other’s data</small></div><i class="sw"></i></div><div class="row"><div>Ads on game sites<small>Off, so games start sooner</small></div><i class="sw"></i></div></div>
+    <div><h2>You hold the switches.</h2><p class="lead">Privacy, sign-ins, cookies and debugging live on one settings page, remembered in your browser.</p></div>
+  </div>
+</div></section>
 <section id="features"><div class="w">
   <h2>Built to keep sites working.</h2><p class="lead">Rewriting happens on the server and in the page, so navigation stays on your address.</p>
   <div class="grid">
@@ -69,10 +90,11 @@ footer{border-top:1px solid var(--line);padding:40px 0;color:var(--dim);font-siz
 </div></section>
 <section id="start"><div class="w two">
   <div><h2>Three commands.</h2><p class="lead">Or use the Deploy button. Set the password right away: without it, anyone with the address can use your relay.</p></div>
-  <pre><span># in the folder with _worker.js and wrangler.jsonc</span>
+  <div style="min-width:0"><pre><span># in the folder with _worker.js and wrangler.jsonc</span>
 npx wrangler deploy --dry-run --outdir dist
 npx wrangler deploy
 npx wrangler secret put PASSWORD</pre>
+  <button type="button" class="btn copy" id="cp">Copy commands</button></div>
 </div></section>
 <section id="faq"><div class="w">
   <h2>Questions</h2><p class="lead">Straight answers, including what does not work.</p>
@@ -83,5 +105,9 @@ npx wrangler secret put PASSWORD</pre>
 </div></section>
 </main>
 <footer><div class="w"><span>Relay v0.14.0 by WhiteDragon</span><a href="https://github.com/whitedragon-software/relay">github.com/whitedragon-software/relay</a></div></footer>
+<script>
+document.querySelectorAll('.seg button').forEach(function(b){b.onclick=function(){document.querySelectorAll('.seg button').forEach(function(x){x.setAttribute('aria-pressed',x===b)});document.getElementById('mu').textContent=b.dataset.u;document.getElementById('mt').textContent=b.dataset.t}});
+document.getElementById('cp').onclick=function(){var b=this;navigator.clipboard.writeText('npx wrangler deploy\nnpx wrangler secret put PASSWORD').then(function(){b.textContent='Copied'},function(){b.textContent='Copy failed'})};
+</script>
 </body>
 </html>
