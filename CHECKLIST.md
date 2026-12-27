@@ -216,17 +216,18 @@ For each: does it load, does navigation inside it work, does the panel show erro
 
 ---
 
-## 13. Heavy sites and captchas (v0.14.0)
+## 13. Heavy sites, games and captchas (v0.14.0)
 
 - [ ] 13.1 With `google.com` on real path, `RELAY/https://www.google.com/maps`: tiles draw; drag, zoom, search a place, get directions; Back works. Turn it off again and check that search still works.
-- [ ] 13.2 Reload a heavy site (`https://react.dev`, `https://excalidraw.com`): hashed `.js`/`.css` files come from cache on the second load.
 - [ ] 13.3 reCAPTCHA, hCaptcha and Turnstile demos (5.1–5.3): the whole widget is visible, no `relay` button over it, the image puzzle opens and can be submitted.
-- [ ] 13.4 hCaptcha demo, Network tab: `getcaptcha` / `checksiteconfig` name the demo site in `host=`, not your relay.
 
 ---
 
 - [ ] 13.5 Google's "unusual traffic" page: ticking "I'm not a robot" opens the puzzle or passes. If it passes but the page comes back, Google is blocking the relay's Cloudflare address.
 - [ ] 13.6 Settings → **Set up Poki, PlayHop and CrazyGames**, then open a game on each: it loads, fullscreen and sound work, a gamepad works if you have one.
+
+---
+
 
 ---
 

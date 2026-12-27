@@ -3,42 +3,15 @@
 ## v0.14.0
 
 ### Added
-- `google.com` is a one-tap real-path suggestion: Google Maps reads `location.pathname`, so it
-  needs real-path mode. It is never switched automatically.
-
-### Changed
-- Upstream requests match what the browser would send to the real site: a cross-origin
-  `Referer` is the origin only (none from https to http); a cross-origin CORS `GET` carries the
-  page's `Origin`; a relay address copied into a custom header, or the relay hostname in a
-  `host=` / `domain=` / `origin=` / `referrer=` / `site=` query parameter, is put back to the
-  real one. The `Referer` now keeps the page's query string.
-- Speed: scripts, styles and fonts with a content hash in the file name (`app.3f9a1c2e.js`) are
-  fetched without cookies, so they are cached even on sites that set cookies.
+- `google.com` is a one-tap real-path suggestion (Google Maps needs real-path mode).
+- Settings → **Set up Poki, PlayHop and CrazyGames** switches the three portals to real path.
+- A documentation page, `docs/index.html`, and a Deploy to Cloudflare button in the README.
 
 ### Fixed
-- Captcha frames report the embedding page's hostname, in URLs and in POST bodies; a nested
-  widget URL used to get the captcha provider's own name, or keep the relay's.
-- The `relay` button is no longer drawn over captcha frames or other small frames.
-- URL objects and Trusted Types values passed to `setAttribute` skipped the relay.
-- `Response.url` and `xhr.responseURL` reported the relay address.
-- reCAPTCHA on Google's "unusual traffic" page: ticking the box opened no puzzle. The page and
-  the widget are on the same real site, so their messages reported the relay's origin while
-  reCAPTCHA expected `https://www.google.com`. Messages to or from a captcha frame now always
-  report the real origin.
-- Game frames lost fullscreen, autoplay or gamepad access when the portal's `<iframe allow>`
-  named real origins; the origins are removed (the feature then applies to the frame's own
-  address), in served HTML and in script-created frames.
-- Settings → Browsing mode has a **Set up Poki, PlayHop and CrazyGames** button that switches the
-  three portals to real path in one tap.
-- Cross-frame messages named the wrong sender. The `postMessage` wrapper called the native method
-  from the receiving window, so `event.source` was the receiver itself. reCAPTCHA showed "Could
-  not connect to the reCAPTCHA service"; game portals and sign-in frames check the same value.
-  Each window now sends through its own sender. Checked in Chromium.
-- Documentation page `docs/index.html` and a Deploy to Cloudflare button in the README.
-- Captcha scripts could be refused by their own `integrity` hash once served through the relay;
-  integrity attributes are now removed, in served HTML and on script-created elements. Captcha
-  URLs no longer carry the relay's name anywhere in their query or fragment.
-- The documentation page is redesigned as a product page.
+- Game frames keep fullscreen, autoplay and gamepad access when a portal's `<iframe allow>`
+  names real origins.
+
+Captcha handling and request headers are unchanged from v0.13.0.
 
 ## v0.13.0
 

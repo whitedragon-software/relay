@@ -810,13 +810,7 @@ sites, where routers read the real path. Debug mode still logs any navigation th
 the relay (`NAVGUARD`); if a Google page still escapes, press **Copy** in the panel right
 after and send it with the browser name.
 
-**Heavy sites and captchas (v0.14.0).** For Google Maps, switch `google.com` to real path in
-Settings. Upstream requests carry the `Referer` and `Origin` a browser would send to the real
-site, and fingerprinted build files are cached without cookies. Captcha frames report the
-embedding page's hostname and are never covered by the relay button. The relay cannot change
-what a provider sees of the network itself: requests leave from Cloudflare addresses, with
-Cloudflare's TLS fingerprint and its `CF-Worker` header, so some sites will still challenge or
-block it.
+**Google Maps.** Switch `google.com` to real path in Settings.
 
 **Game portals.** Settings → **Set up Poki, PlayHop and CrazyGames** switches the three portals
 to real path in one tap. Origins named in an iframe's `allow` list are removed so game frames
