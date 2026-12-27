@@ -30,6 +30,15 @@
   address), in served HTML and in script-created frames.
 - Settings → Browsing mode has a **Set up Poki, PlayHop and CrazyGames** button that switches the
   three portals to real path in one tap.
+- Cross-frame messages named the wrong sender. The `postMessage` wrapper called the native method
+  from the receiving window, so `event.source` was the receiver itself. reCAPTCHA showed "Could
+  not connect to the reCAPTCHA service"; game portals and sign-in frames check the same value.
+  Each window now sends through its own sender. Checked in Chromium.
+- Documentation page `docs/index.html` and a Deploy to Cloudflare button in the README.
+- Captcha scripts could be refused by their own `integrity` hash once served through the relay;
+  integrity attributes are now removed, in served HTML and on script-created elements. Captcha
+  URLs no longer carry the relay's name anywhere in their query or fragment.
+- The documentation page is redesigned as a product page.
 
 ## v0.13.0
 

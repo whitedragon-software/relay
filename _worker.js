@@ -4527,6 +4527,8 @@ async function handleRelayRequest(request, env, ctx) {
       .on('link[href]', new AttrRewriter('href', baseUrl, proxyOrigin))
       .on('iframe[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
       .on('iframe[allow]', new AllowRewriter())
+      .on('script[integrity]', new IntegrityRemover())
+      .on('link[integrity]', new IntegrityRemover())
       .on('video[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
       .on('video[poster]', new AttrRewriter('poster', baseUrl, proxyOrigin))
       .on('audio[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
@@ -5094,6 +5096,14 @@ function resolveAndProxy(value, baseUrl, proxyOrigin) {
     return proxify(abs, proxyOrigin);
   } catch {
     return null;
+  }
+}
+
+// A script or stylesheet that now comes through the relay must not be refused by its own
+// integrity hash (a captcha whose script is refused "could not connect to the service").
+class IntegrityRemover {
+  element(el) {
+    el.removeAttribute('integrity');
   }
 }
 
@@ -5810,6 +5820,11 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
               return pre + btoa(real).replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=/g, '.');
             } catch (e) { return m; }
           });
+          if (relayIsCaptchaUrl(abs)) {
+            tail = tail.split(encodeURIComponent(proxyOrigin + '/') + 'http').join('http');
+            tail = tail.split(proxyOrigin + '/http').join('http');
+            tail = tail.split(RELAY_HOST).join(base.host);
+          }
           return abs.slice(0, q) + tail;
         } catch (e) {
           return abs;
@@ -5933,6 +5948,14 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         }
       } catch (e) {}
 
+      try {
+        [window.HTMLScriptElement, window.HTMLLinkElement].forEach(function(C) {
+          var d = C && Object.getOwnPropertyDescriptor(C.prototype, 'integrity');
+          if (!d || !d.set) return;
+          Object.defineProperty(C.prototype, 'integrity', { get: d.get, set: function() {}, configurable: true, enumerable: d.enumerable });
+        });
+      } catch (e) {}
+
       var RELAY_URL_ATTR_NAMES = { href: 1, src: 1, action: 1, formaction: 1, data: 1, poster: 1 };
       // The getters below hand the page the REAL url (so frameworks find no mismatch). That
       // is wrong at one moment: inside a click / key / submit handler, page code very often
@@ -5955,6 +5978,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       try {
         Element.prototype.setAttribute = function(name, value) {
           try {
+            if (name === 'integrity' && (this.tagName === 'SCRIPT' || this.tagName === 'LINK')) return;
             if (name === 'allow' && this.tagName === 'IFRAME') value = relayCleanAllow(value);
             // URL objects and Trusted Types values (Google's apps) are not strings.
             if (RELAY_URL_ATTR_NAMES[name] && value !== null && (typeof value === 'string' || typeof value === 'object')) {
