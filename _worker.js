@@ -186,12 +186,6 @@
 //   every browser, not only where the Navigation API can catch it. Not applied in
 //   real-path mode. COOP / COEP headers are stripped like the other relay-origin headers.
 
-// v0.14.0 changes
-// - google.com is a suggested real-path site (Google Maps), Settings has a one-tap game
-//   portal setup, and origins named in an iframe allow list are removed.
-// - Captcha handling and request headers are as in v0.13.0: the changes made to them while
-//   v0.14.0 was being written broke solving and were taken out.
-
 const SW_PATH = '/__proxy_sw.js';
 const INJECT_PATH = '/__relay_inject.js';
 const SETTINGS_PATH = '/settings';
@@ -233,7 +227,7 @@ const MODE_MAX_SITES = 40;
 // Sites known to need real-path mode (client-side routers that read
 // location.pathname). Offered as one-tap buttons in Settings, never applied
 // automatically.
-const SUGGESTED_REAL_PATH = ['google.com', 'openfront.io', 'poki.com', 'playhop.com', 'crazygames.com', 'github.com', 'bbc.com', 'bbc.co.uk', 'react.dev'];
+const SUGGESTED_REAL_PATH = ['openfront.io', 'poki.com', 'playhop.com', 'crazygames.com', 'github.com', 'bbc.com', 'bbc.co.uk', 'react.dev'];
 const CTX_COOKIE = '__relay_ctx';
 const DEBUG_PATH = '/__relay_debug';
 // OPTIONAL speed switch, OFF by default: hostnames matching this are answered
@@ -1352,7 +1346,7 @@ const HOME_HTML = `<!doctype html>
 
     <footer>
       <span id="originLabel"></span>
-      <span>build v0.14.0 · path-embedded</span>
+      <span>build v0.13.0 · path-embedded</span>
     </footer>
   </div>
 
@@ -1989,14 +1983,9 @@ function speedPage() {
   label { display:inline-flex; align-items:center; gap:6px; font-size:14px; margin:0 14px 6px 0; }
   textarea, input[type=text] { width:100%; border:1px solid var(--border); background:var(--surface); color:var(--text); border-radius:4px; padding:10px 12px; font-size:14px; font-family:ui-monospace,monospace; }
   table { width:100%; border-collapse:collapse; font-size:13px; margin:6px 0 4px; }
-  td, th { text-align:left; padding:7px 6px; border-bottom:1px solid var(--border); vertical-align:top; overflow-wrap:break-word; }
+  td, th { text-align:left; padding:7px 6px; border-bottom:1px solid var(--border); vertical-align:top; word-break:break-word; }
   th { color:var(--text-dim); font-weight:500; font-size:12px; }
   td.num, th.num { text-align:right; white-space:nowrap; font-family:ui-monospace,monospace; }
-  /* The two-column result tables (label, value): a long value (a rate with a failure note) used to
-     take the whole width and squeeze the label into a one-letter column. The label keeps a real
-     width and never breaks inside a word; the value may wrap. The sites table keeps its nowrap numbers. */
-  #rLat td:first-child, #rXfer td:first-child, #rProxy td:first-child, #rWs td:first-child { width:48%; min-width:12ch; word-break:normal; overflow-wrap:normal; }
-  #rLat td.num, #rXfer td.num, #rProxy td.num, #rWs td.num { white-space:normal; overflow-wrap:anywhere; }
   .status { font-family:ui-monospace,monospace; font-size:13px; color:var(--text-dim); min-height:20px; margin-top:10px; }
   .bar { height:4px; background:var(--border); border-radius:2px; overflow:hidden; margin-top:8px; }
   .bar > div { height:100%; width:0; background:var(--accent); transition:width .2s; }
@@ -3065,7 +3054,6 @@ function settingsPage(o) {
   const NOTES = {
     real: 'Saved. That site now opens in real-path mode — reload it.',
     original: 'Saved. That site now opens in original mode — reload it.',
-    games: 'Saved. Poki, PlayHop and CrazyGames now open in real-path mode — reload them.',
     invalid: 'That does not look like a site address (try poki.com).',
     'debug-on': 'Debug bar is on for 24 hours.',
     'debug-off': 'Debug bar is off.',
@@ -3244,7 +3232,6 @@ function settingsPage(o) {
         <div class="field"><input name="site" placeholder="poki.com" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="url"><button type="submit">Use real path</button></div>
       </form>
       ${suggestions ? '<p class="sub" style="margin-top:14px">Sites known to need real path:</p><div class="chips">' + suggestions + '</div>' : ''}
-      <div class="actions">${form('mode_games', {}, 'Set up Poki, PlayHop and CrazyGames')}</div>
     </section>
 
     <section>
@@ -3828,12 +3815,6 @@ async function handleRelayRequest(request, env, ctx) {
             // A stale real-path context would otherwise keep re-routing bare paths.
             headers.append('Set-Cookie', CTX_COOKIE + '=; Path=/; Max-Age=0; Secure; SameSite=Lax');
           }
-        } else if (action === 'mode_games') {
-          const portals = ['poki.com', 'playhop.com', 'crazygames.com'];
-          const next = rpHosts.filter((h) => !portals.includes(h)).concat(portals).slice(-MODE_MAX_SITES);
-          headers.append('Set-Cookie', modeCookieHeader(next));
-          headers.append('Set-Cookie', CTX_COOKIE + '=; Path=/; Max-Age=0; Secure; SameSite=Lax');
-          note = 'games';
         } else if (/^(rtc|keep|iso|ads)_(on|off)$/.test(action)) {
           const pm = /^(rtc|keep|iso|ads)_(on|off)$/.exec(action);
           const cur = getPrivFlags(request);
@@ -4513,7 +4494,6 @@ async function handleRelayRequest(request, env, ctx) {
       .on('script[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
       .on('link[href]', new AttrRewriter('href', baseUrl, proxyOrigin))
       .on('iframe[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
-      .on('iframe[allow]', new AllowRewriter())
       .on('video[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
       .on('video[poster]', new AttrRewriter('poster', baseUrl, proxyOrigin))
       .on('audio[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
@@ -5060,19 +5040,6 @@ function resolveAndProxy(value, baseUrl, proxyOrigin) {
     return proxify(abs, proxyOrigin);
   } catch {
     return null;
-  }
-}
-
-// Server-side twin of relayCleanAllow (see the injected script).
-function cleanAllow(v) {
-  return String(v).split(';').map((part) => {
-    const t = part.trim();
-    return t.includes("'none'") ? t : t.split(/\s+/)[0];
-  }).filter(Boolean).join('; ');
-}
-class AllowRewriter {
-  element(el) {
-    el.setAttribute('allow', cleanAllow(el.getAttribute('allow') || ''));
   }
 }
 
@@ -5847,27 +5814,6 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         return url;
       }
 
-      // An iframe's allow list that names origins ("autoplay https://games.example") denies the
-      // feature here, because the frame's origin is the relay. Keep the feature names only:
-      // that means "the frame's own src", which is what the list meant. 'none' stays.
-      function relayCleanAllow(v) {
-        return String(v).split(';').map(function(part) {
-          var t = part.trim();
-          return t.indexOf("'none'") !== -1 ? t : t.split(' ')[0];
-        }).filter(function(t) { return t; }).join('; ');
-      }
-      try {
-        var relayAllowDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'allow');
-        if (relayAllowDesc && relayAllowDesc.set) {
-          Object.defineProperty(HTMLIFrameElement.prototype, 'allow', {
-            get: relayAllowDesc.get,
-            set: function(v) { relayAllowDesc.set.call(this, relayCleanAllow(v)); },
-            configurable: true,
-            enumerable: relayAllowDesc.enumerable
-          });
-        }
-      } catch (e) {}
-
       var RELAY_URL_ATTR_NAMES = { href: 1, src: 1, action: 1, formaction: 1, data: 1, poster: 1 };
       // The getters below hand the page the REAL url (so frameworks find no mismatch). That
       // is wrong at one moment: inside a click / key / submit handler, page code very often
@@ -5890,7 +5836,6 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       try {
         Element.prototype.setAttribute = function(name, value) {
           try {
-            if (name === 'allow' && this.tagName === 'IFRAME') value = relayCleanAllow(value);
             if (RELAY_URL_ATTR_NAMES[name] && typeof value === 'string') {
               value = toProxied(value);
             }
@@ -6040,7 +5985,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         panel.innerHTML =
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' +
           'padding:6px 8px;background:#1a1a1a;border-bottom:1px solid #333;position:sticky;top:0;">' +
-          '<span style="color:#ccc;">relay v0.14.0 \u2014 failed requests</span>' +
+          '<span style="color:#ccc;">relay v0.13.0 \u2014 failed requests</span>' +
           '<span style="display:flex;gap:6px 10px;align-items:center;flex-wrap:wrap;">' +
           '<button id="__relay_debug_ip" title="Show your IP and the IP sites see" style="background:none;border:1px solid #444;' +
           'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;">IP</button>' +
