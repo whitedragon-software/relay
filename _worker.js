@@ -186,6 +186,39 @@
 //   every browser, not only where the Navigation API can catch it. Not applied in
 //   real-path mode. COOP / COEP headers are stripped like the other relay-origin headers.
 
+// v0.14.0 changes
+// - google.com is a suggested real-path site (Google Maps), Settings has a one-tap game
+//   portal setup, and origins named in an iframe allow list are removed.
+// - Captcha handling and request headers are as in v0.13.0: the changes made to them while
+//   v0.14.0 was being written broke solving and were taken out.
+
+// ---- Google challenge pages ("native" mode) ----------------------------------
+// On reCAPTCHA's own pages (/recaptcha/..., the "unusual traffic" /sorry page) the relay
+// stays out of the widget's way: no postMessage wrapper, no virtual message origins, no
+// site-name rewriting, no unwrapping of URL getters. Page, frames and scripts all see ONE
+// origin, the relay's. For that, the absolute Google addresses written inside the captcha
+// scripts are pointed at the relay. Delete this pattern's matches (use /^$/) to turn it off.
+const CHALLENGE_URL = /^https:\/\/(www\.google\.com\/(recaptcha|sorry)(\/|\?|$)|www\.gstatic\.com\/recaptcha\/|www\.recaptcha\.net\/recaptcha\/)/i;
+const CHALLENGE_LITERAL = /https:(\\?\/\\?\/)(www\.google\.com|www\.gstatic\.com|www\.recaptcha\.net)(?=[\\\/"'?])/g;
+function challengeRewrite(text, proxyOrigin) {
+  return String(text).replace(CHALLENGE_LITERAL, (m, slashes) => {
+    const wrap = proxyOrigin + '/';
+    return (slashes.includes('\\') ? wrap.replace(/\//g, '\\/') : wrap) + m;
+  });
+}
+class ChallengeScriptRewriter {
+  constructor(proxyOrigin) { this.proxyOrigin = proxyOrigin; this.buffer = ''; }
+  text(chunk) {
+    this.buffer += chunk.text;
+    if (!chunk.lastInTextNode) { chunk.remove(); return; }
+    chunk.replace(challengeRewrite(this.buffer, this.proxyOrigin), { html: true });
+    this.buffer = '';
+  }
+}
+class IntegrityRemover {
+  element(el) { el.removeAttribute('integrity'); }
+}
+
 const SW_PATH = '/__proxy_sw.js';
 const INJECT_PATH = '/__relay_inject.js';
 const SETTINGS_PATH = '/settings';
@@ -227,7 +260,7 @@ const MODE_MAX_SITES = 40;
 // Sites known to need real-path mode (client-side routers that read
 // location.pathname). Offered as one-tap buttons in Settings, never applied
 // automatically.
-const SUGGESTED_REAL_PATH = ['openfront.io', 'poki.com', 'playhop.com', 'crazygames.com', 'github.com', 'bbc.com', 'bbc.co.uk', 'react.dev'];
+const SUGGESTED_REAL_PATH = ['google.com', 'openfront.io', 'poki.com', 'playhop.com', 'crazygames.com', 'github.com', 'bbc.com', 'bbc.co.uk', 'react.dev'];
 const CTX_COOKIE = '__relay_ctx';
 const DEBUG_PATH = '/__relay_debug';
 // OPTIONAL speed switch, OFF by default: hostnames matching this are answered
@@ -1346,7 +1379,7 @@ const HOME_HTML = `<!doctype html>
 
     <footer>
       <span id="originLabel"></span>
-      <span>build v0.13.0 · path-embedded</span>
+      <span>build v0.14.0 · path-embedded</span>
     </footer>
   </div>
 
@@ -1983,9 +2016,14 @@ function speedPage() {
   label { display:inline-flex; align-items:center; gap:6px; font-size:14px; margin:0 14px 6px 0; }
   textarea, input[type=text] { width:100%; border:1px solid var(--border); background:var(--surface); color:var(--text); border-radius:4px; padding:10px 12px; font-size:14px; font-family:ui-monospace,monospace; }
   table { width:100%; border-collapse:collapse; font-size:13px; margin:6px 0 4px; }
-  td, th { text-align:left; padding:7px 6px; border-bottom:1px solid var(--border); vertical-align:top; word-break:break-word; }
+  td, th { text-align:left; padding:7px 6px; border-bottom:1px solid var(--border); vertical-align:top; overflow-wrap:break-word; }
   th { color:var(--text-dim); font-weight:500; font-size:12px; }
   td.num, th.num { text-align:right; white-space:nowrap; font-family:ui-monospace,monospace; }
+  /* The two-column result tables (label, value): a long value (a rate with a failure note) used to
+     take the whole width and squeeze the label into a one-letter column. The label keeps a real
+     width and never breaks inside a word; the value may wrap. The sites table keeps its nowrap numbers. */
+  #rLat td:first-child, #rXfer td:first-child, #rProxy td:first-child, #rWs td:first-child { width:48%; min-width:12ch; word-break:normal; overflow-wrap:normal; }
+  #rLat td.num, #rXfer td.num, #rProxy td.num, #rWs td.num { white-space:normal; overflow-wrap:anywhere; }
   .status { font-family:ui-monospace,monospace; font-size:13px; color:var(--text-dim); min-height:20px; margin-top:10px; }
   .bar { height:4px; background:var(--border); border-radius:2px; overflow:hidden; margin-top:8px; }
   .bar > div { height:100%; width:0; background:var(--accent); transition:width .2s; }
@@ -3054,6 +3092,7 @@ function settingsPage(o) {
   const NOTES = {
     real: 'Saved. That site now opens in real-path mode — reload it.',
     original: 'Saved. That site now opens in original mode — reload it.',
+    games: 'Saved. Poki, PlayHop and CrazyGames now open in real-path mode — reload them.',
     invalid: 'That does not look like a site address (try poki.com).',
     'debug-on': 'Debug bar is on for 24 hours.',
     'debug-off': 'Debug bar is off.',
@@ -3232,6 +3271,7 @@ function settingsPage(o) {
         <div class="field"><input name="site" placeholder="poki.com" autocomplete="off" autocapitalize="none" autocorrect="off" spellcheck="false" inputmode="url"><button type="submit">Use real path</button></div>
       </form>
       ${suggestions ? '<p class="sub" style="margin-top:14px">Sites known to need real path:</p><div class="chips">' + suggestions + '</div>' : ''}
+      <div class="actions">${form('mode_games', {}, 'Set up Poki, PlayHop and CrazyGames')}</div>
     </section>
 
     <section>
@@ -3815,6 +3855,12 @@ async function handleRelayRequest(request, env, ctx) {
             // A stale real-path context would otherwise keep re-routing bare paths.
             headers.append('Set-Cookie', CTX_COOKIE + '=; Path=/; Max-Age=0; Secure; SameSite=Lax');
           }
+        } else if (action === 'mode_games') {
+          const portals = ['poki.com', 'playhop.com', 'crazygames.com'];
+          const next = rpHosts.filter((h) => !portals.includes(h)).concat(portals).slice(-MODE_MAX_SITES);
+          headers.append('Set-Cookie', modeCookieHeader(next));
+          headers.append('Set-Cookie', CTX_COOKIE + '=; Path=/; Max-Age=0; Secure; SameSite=Lax');
+          note = 'games';
         } else if (/^(rtc|keep|iso|ads)_(on|off)$/.test(action)) {
           const pm = /^(rtc|keep|iso|ads)_(on|off)$/.exec(action);
           const cur = getPrivFlags(request);
@@ -4139,7 +4185,14 @@ async function handleRelayRequest(request, env, ctx) {
     // edge cache: a cached live playlist is stale within seconds (live video
     // stalls), and a cached FULL body must never answer a Range request (the
     // cache key ignores Range, so seeking and resumed downloads broke).
-    const noEdgeCache = request.headers.has('Range') || /\.(m3u8|mpd)$/i.test(parsedTarget.pathname);
+    // The PAGE making the request is a challenge page; and, for documents, the document is
+    // one too and is either opened directly or framed by one (a widget on another site keeps
+    // the ordinary handling).
+    const fromChallenge = !!pageCtx.referer && CHALLENGE_URL.test(pageCtx.referer);
+    const challengeTarget = CHALLENGE_URL.test(parsedTarget.href);
+    const challengeDoc = challengeTarget && (fromChallenge || request.headers.get('Sec-Fetch-Dest') === 'document');
+
+    const noEdgeCache = fromChallenge || challengeTarget || request.headers.has('Range') || /\.(m3u8|mpd)$/i.test(parsedTarget.pathname);
 
     const cacheable = request.method === 'GET' && !cookieHeader && !noEdgeCache;
     const cache = caches.default;
@@ -4200,7 +4253,11 @@ async function handleRelayRequest(request, env, ctx) {
     // request, silently dropping POST bodies (breaks GraphQL calls, search
     // suggestions, and anything else proxied fetch/XHR calls send as POST).
     if (!['GET', 'HEAD'].includes(request.method) && request.body) {
-      const authBody = await maybeRewriteAuthBody(request, parsedTarget, proxyOrigin, pageCtx);
+      let authBody = await maybeRewriteAuthBody(request, parsedTarget, proxyOrigin, pageCtx);
+      // Challenge forms name the page they came from: give Google its own address back.
+      if (authBody === null && fromChallenge && /x-www-form-urlencoded|json|text\/plain/.test(request.headers.get('Content-Type') || '')) {
+        authBody = replaceRelayOrigin(await request.text(), proxyOrigin, pageCtx.origin);
+      }
       if (authBody !== null) {
         upstreamInit.body = authBody;
       } else {
@@ -4333,6 +4390,14 @@ async function handleRelayRequest(request, env, ctx) {
     // chunk fetched by one visitor is then served instantly to the next,
     // skipping the origin and the Worker's rewriting path entirely.
     if (!isHtml) {
+      if (fromChallenge && upstream.status === 200 && /javascript/i.test(contentType)) {
+        const js = challengeRewrite(await upstream.text(), proxyOrigin);
+        const jsHeaders = new Headers(upstream.headers);
+        withJarCookies(jsHeaders, jarSetCookies);
+        for (const h of ['Content-Encoding', 'Content-Length', 'Transfer-Encoding']) jsHeaders.delete(h);
+        jsHeaders.set('Cache-Control', 'no-store');
+        return new Response(js, { status: 200, headers: jsHeaders });
+      }
       // Search engines increasingly deliver actual result data via a
       // separate payload fetched by client-side JS (confirmed for
       // DuckDuckGo's links.duckduckgo.com/d.js) rather than embedding
@@ -4494,6 +4559,7 @@ async function handleRelayRequest(request, env, ctx) {
       .on('script[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
       .on('link[href]', new AttrRewriter('href', baseUrl, proxyOrigin))
       .on('iframe[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
+      .on('iframe[allow]', new AllowRewriter())
       .on('video[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
       .on('video[poster]', new AttrRewriter('poster', baseUrl, proxyOrigin))
       .on('audio[src]', new AttrRewriter('src', baseUrl, proxyOrigin))
@@ -4508,7 +4574,11 @@ async function handleRelayRequest(request, env, ctx) {
       .on('meta[http-equiv]', new MetaRefreshRewriter(baseUrl, proxyOrigin))
       .on('meta[http-equiv]', new MetaCspRemover())
       .on('head', new BaseTagInjector(proxiedBase))
-      .on('head', new ScriptInjector(proxyOrigin, spoofPath, gameCtx, injected.ver, leanFrame, privFlags));
+      .on('head', new ScriptInjector(proxyOrigin, spoofPath, gameCtx, injected.ver, leanFrame, privFlags, challengeDoc));
+    if (challengeTarget) {
+      rewriter.on('script[integrity]', new IntegrityRemover()).on('link[integrity]', new IntegrityRemover());
+    }
+    if (challengeDoc) rewriter.on('script', new ChallengeScriptRewriter(proxyOrigin));
 
     const transformed = rewriter.transform(upstream);
 
@@ -5043,6 +5113,19 @@ function resolveAndProxy(value, baseUrl, proxyOrigin) {
   }
 }
 
+// Server-side twin of relayCleanAllow (see the injected script).
+function cleanAllow(v) {
+  return String(v).split(';').map((part) => {
+    const t = part.trim();
+    return t.includes("'none'") ? t : t.split(/\s+/)[0];
+  }).filter(Boolean).join('; ');
+}
+class AllowRewriter {
+  element(el) {
+    el.setAttribute('allow', cleanAllow(el.getAttribute('allow') || ''));
+  }
+}
+
 // Mobile/data win: decode images off the main thread by default. Only set
 // when absent, so a site managing decoding (or prioritizing an LCP hero
 // image via fetchpriority) is left exactly as it authored it.
@@ -5228,7 +5311,8 @@ async function getInjected(proxyOrigin, cookieJar) {
 // cacheable file. If an inline script is ever blocked the file falls back to
 // normal mode, so a failure here costs a feature, never the page.
 class ScriptInjector {
-  constructor(proxyOrigin, realPath, gameMode, ver, lean, flags) {
+  constructor(proxyOrigin, realPath, gameMode, ver, lean, flags, challenge) {
+    this.challenge = !!challenge;
     this.proxyOrigin = proxyOrigin;
     this.realPath = realPath || '';
     this.gameMode = !!gameMode;
@@ -5239,7 +5323,7 @@ class ScriptInjector {
   }
   element(el) {
     const cfg = 'window.__relayCfg={p:' + JSON.stringify(this.realPath).replace(/</g, '\\u003c') +
-      ',g:' + (this.gameMode ? 1 : 0) + ',l:' + (this.lean ? 1 : 0) + ',r:' + (this.rtc ? 1 : 0) + ',i:' + (this.iso ? 1 : 0) + '};';
+      ',g:' + (this.gameMode ? 1 : 0) + ',l:' + (this.lean ? 1 : 0) + ',r:' + (this.rtc ? 1 : 0) + ',i:' + (this.iso ? 1 : 0) + ',c:' + (this.challenge ? 1 : 0) + '};';
     const src = this.proxyOrigin + INJECT_PATH + '?v=' + this.ver;
     el.prepend('<script>' + cfg + '</script><script src="' + escapeHtml(src) + '"></script>', { html: true });
   }
@@ -5264,6 +5348,8 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       var relayLean = !!(self.__relayCfg && self.__relayCfg.l);
       // WebRTC protection (Settings -> Privacy): see the RTCPeerConnection patch.
       var relayRtc = !!(self.__relayCfg && self.__relayCfg.r);
+      // Google challenge page: stay out of the captcha's way (see CHALLENGE_URL).
+      var relayChallenge = !!(self.__relayCfg && self.__relayCfg.c);
       // Storage isolation (Settings -> Privacy and sign-ins).
       var relayIso = !!(self.__relayCfg && self.__relayCfg.i);
       // Cookie jar (see COOKIE_JAR on the server): document.cookie is replaced
@@ -5682,6 +5768,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         return /^https?:\\/\\/([^\\/?#]*\\.)?(accounts\\.google\\.com|facebook\\.com|facebook\\.net|appleid\\.apple\\.com|login\\.microsoftonline\\.com|login\\.live\\.com|b2clogin\\.com|auth0\\.com|okta\\.com|oktapreview\\.com|onelogin\\.com|github\\.com|discord\\.com|slack\\.com|linkedin\\.com|twitter\\.com|x\\.com|id\\.twitch\\.tv|id\\.atlassian\\.com|auth\\.openai\\.com|accounts\\.spotify\\.com)(\\/|\\?|#|$)/i.test(u);
       }
       function relayFixCaptchaUrl(abs) {
+        if (relayChallenge) return abs;
         try {
           if (!RELAY_HOST || (abs.indexOf(RELAY_HOST) === -1 && abs.indexOf('co=') === -1) || !(relayIsCaptchaUrl(abs) || relayIsAuthUrl(abs))) return abs;
           var q = abs.search(/[?#]/);
@@ -5814,6 +5901,35 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         return url;
       }
 
+      // An iframe's allow list that names origins ("autoplay https://games.example") denies the
+      // feature here, because the frame's origin is the relay. Keep the feature names only:
+      // that means "the frame's own src", which is what the list meant. 'none' stays.
+      function relayCleanAllow(v) {
+        return String(v).split(';').map(function(part) {
+          var t = part.trim();
+          return t.indexOf("'none'") !== -1 ? t : t.split(' ')[0];
+        }).filter(function(t) { return t; }).join('; ');
+      }
+      try {
+        var relayAllowDesc = Object.getOwnPropertyDescriptor(HTMLIFrameElement.prototype, 'allow');
+        if (relayAllowDesc && relayAllowDesc.set) {
+          Object.defineProperty(HTMLIFrameElement.prototype, 'allow', {
+            get: relayAllowDesc.get,
+            set: function(v) { relayAllowDesc.set.call(this, relayCleanAllow(v)); },
+            configurable: true,
+            enumerable: relayAllowDesc.enumerable
+          });
+        }
+      } catch (e) {}
+
+      // The captcha scripts are rewritten on the way through, so their integrity hashes no longer match.
+      try {
+        var relayIntDesc = Object.getOwnPropertyDescriptor(HTMLScriptElement.prototype, 'integrity');
+        if (relayChallenge && relayIntDesc) {
+          Object.defineProperty(HTMLScriptElement.prototype, 'integrity', { get: relayIntDesc.get, set: function() {}, configurable: true });
+        }
+      } catch (e) {}
+
       var RELAY_URL_ATTR_NAMES = { href: 1, src: 1, action: 1, formaction: 1, data: 1, poster: 1 };
       // The getters below hand the page the REAL url (so frameworks find no mismatch). That
       // is wrong at one moment: inside a click / key / submit handler, page code very often
@@ -5836,6 +5952,8 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       try {
         Element.prototype.setAttribute = function(name, value) {
           try {
+            if (relayChallenge && name === 'integrity') return;
+            if (name === 'allow' && this.tagName === 'IFRAME') value = relayCleanAllow(value);
             if (RELAY_URL_ATTR_NAMES[name] && typeof value === 'string') {
               value = toProxied(value);
             }
@@ -5845,7 +5963,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         Element.prototype.getAttribute = function(name) {
           var v = relayNativeGetAttr.call(this, name);
           try {
-            if (RELAY_URL_ATTR_NAMES[name]) return (RELAY_NAV_ATTR_NAMES[name] && relayInNavEvent()) ? v : fromProxied(v);
+            if (RELAY_URL_ATTR_NAMES[name]) return (relayChallenge || (RELAY_NAV_ATTR_NAMES[name] && relayInNavEvent())) ? v : fromProxied(v);
           } catch (e) {}
           return v;
         };
@@ -5884,7 +6002,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
               var d = Object.getOwnPropertyDescriptor(ctor.prototype, prop);
               if (!d || !d.get || !d.set) return;
               Object.defineProperty(ctor.prototype, prop, {
-                get: function() { var pv = d.get.call(this); return (nav && relayInNavEvent()) ? pv : fromProxied(pv); },
+                get: function() { var pv = d.get.call(this); return (relayChallenge || (nav && relayInNavEvent())) ? pv : fromProxied(pv); },
                 set: function(v) { d.set.call(this, toProxied(String(v))); },
                 configurable: true
               });
@@ -5962,6 +6080,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
 
       function relayEnsurePanel() {
         if (document.getElementById('__relay_debug_toggle')) return;
+        if (relayChallenge && window.top !== window) return;
 
         var toggle = document.createElement('button');
         toggle.id = '__relay_debug_toggle';
@@ -5985,7 +6104,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
         panel.innerHTML =
           '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;' +
           'padding:6px 8px;background:#1a1a1a;border-bottom:1px solid #333;position:sticky;top:0;">' +
-          '<span style="color:#ccc;">relay v0.13.0 \u2014 failed requests</span>' +
+          '<span style="color:#ccc;">relay v0.14.0 \u2014 failed requests</span>' +
           '<span style="display:flex;gap:6px 10px;align-items:center;flex-wrap:wrap;">' +
           '<button id="__relay_debug_ip" title="Show your IP and the IP sites see" style="background:none;border:1px solid #444;' +
           'color:#ccc;border-radius:3px;cursor:pointer;font-size:10px;padding:4px 9px;">IP</button>' +
@@ -7048,6 +7167,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       // Rewriting targetOrigin to '*' trades away the origin check the page
       // author intended, for correctness of delivery.
       function relayPatchPostMessage(w) {
+        if (relayChallenge) return;
         try {
           if (!w || w.__relayPM) return;
           var orig = w.postMessage;
@@ -7113,7 +7233,7 @@ function buildInjectedScript(proxyOrigin, cookieJar) {
       }
       try {
         var relayMeDesc = Object.getOwnPropertyDescriptor(MessageEvent.prototype, 'origin');
-        if (relayMeDesc && relayMeDesc.get) {
+        if (relayMeDesc && relayMeDesc.get && !relayChallenge) {
           Object.defineProperty(MessageEvent.prototype, 'origin', {
             get: function() {
               var o = relayMeDesc.get.call(this);

@@ -11,7 +11,14 @@
 - Game frames keep fullscreen, autoplay and gamepad access when a portal's `<iframe allow>`
   names real origins.
 
-Captcha handling and request headers are unchanged from v0.13.0.
+Request headers and captcha widgets on other sites are handled as in v0.13.0.
+
+### Changed
+- Google's own challenge pages (`/sorry`, `/recaptcha/…`) are left alone: no `postMessage`
+  wrapper, no virtual message origins, no captcha address rewriting. The Google addresses
+  written inside the captcha scripts are pointed at the relay, so page, frames and scripts see
+  one origin; these responses are not cached. Checked end to end with a stand-in widget in the
+  Workers runtime and Chromium, not against Google.
 
 ## v0.13.0
 
