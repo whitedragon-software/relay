@@ -219,6 +219,25 @@ class IntegrityRemover {
   element(el) { el.removeAttribute('integrity'); }
 }
 
+// reCAPTCHA tells Google which site it is on in the co= parameter (base64 of the origin, "."
+// as padding). The BROWSER keeps the relay's address there, so that the frames agree with each
+// other; only the copy sent UPSTREAM names the real site, which is what the site key allows.
+function upstreamCaptchaOrigin(href, proxyOrigin, pageOrigin) {
+  try {
+    const u = new URL(href);
+    const co = u.searchParams.get('co');
+    if (!co || !pageOrigin || !CHALLENGE_URL.test(href)) return href;
+    const named = new URL(atob(co.replace(/\./g, '=').replace(/-/g, '+').replace(/_/g, '/')));
+    if (named.hostname !== new URL(proxyOrigin).hostname) return href;
+    const real = new URL(pageOrigin);
+    const origin = real.protocol + '//' + real.hostname + ':' + (real.port || (real.protocol === 'https:' ? '443' : '80'));
+    u.searchParams.set('co', btoa(origin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=/g, '.'));
+    return u.href;
+  } catch {
+    return href;
+  }
+}
+
 const SW_PATH = '/__proxy_sw.js';
 const INJECT_PATH = '/__relay_inject.js';
 const SETTINGS_PATH = '/settings';
@@ -4266,7 +4285,7 @@ async function handleRelayRequest(request, env, ctx) {
       }
     }
 
-    const upstreamHref = stripProxyFromQuery(parsedTarget, proxyOrigin, pageCtx.origin);
+    const upstreamHref = upstreamCaptchaOrigin(stripProxyFromQuery(parsedTarget, proxyOrigin, pageCtx.origin), proxyOrigin, pageCtx.origin);
     // Long-polling (socket.io's polling transport, Engine.IO, SSE-like endpoints)
     // holds a response for 25-30 s before sending headers, which the 20 s header
     // timeout read as a dead target and turned into a 502: "connection error".
