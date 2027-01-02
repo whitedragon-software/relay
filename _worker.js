@@ -4592,8 +4592,10 @@ async function handleRelayRequest(request, env, ctx) {
       .on('source[srcset]', new SrcsetRewriter(baseUrl, proxyOrigin))
       .on('meta[http-equiv]', new MetaRefreshRewriter(baseUrl, proxyOrigin))
       .on('meta[http-equiv]', new MetaCspRemover())
-      .on('head', new BaseTagInjector(proxiedBase))
-      .on('head', new ScriptInjector(proxyOrigin, spoofPath, gameCtx, injected.ver, leanFrame, privFlags, challengeDoc));
+      .on('head', new BaseTagInjector(proxiedBase));
+    // Nothing of the relay's runs on a challenge page: its own requests resolve through <base>
+    // (and the server repairs root-relative ones from the Referer), so no patch can stall it.
+    if (!challengeDoc) rewriter.on('head', new ScriptInjector(proxyOrigin, spoofPath, gameCtx, injected.ver, leanFrame, privFlags));
     if (challengeTarget) {
       rewriter.on('script[integrity]', new IntegrityRemover()).on('link[integrity]', new IntegrityRemover());
     }
